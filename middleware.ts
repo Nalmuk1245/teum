@@ -17,8 +17,11 @@ import { basicAuthOk, parseAllowedHosts } from "@/lib/basicAuth";
 
 export function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
+  if(process.env.TEUM_ROLE==="ui"&&pathname.startsWith("/api/"))return new NextResponse("API는 거래 엔진에서 제공",{status:404});
+  if(process.env.TEUM_ROLE==="engine"&&!pathname.startsWith("/api/"))return new NextResponse("UI는 게이트웨이로 접속",{status:404});
 
   const expected = process.env.BASIC_AUTH;
+  if(process.env.TEUM_PUBLIC==="true"&&(!expected||!process.env.ALLOWED_HOSTS))return new NextResponse("공개 서버 인증 설정 필요",{status:503});
   const healthProbe = pathname === "/api/health" && req.method === "GET";
   if (expected && !healthProbe && !basicAuthOk(req.headers.get("authorization"), expected)) {
     return new NextResponse("인증 필요", {

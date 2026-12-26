@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { CONFIG } from "@/lib/config";
 import { getListingAuto, setListingAuto } from "@/lib/listings";
 
 export const dynamic = "force-dynamic";
@@ -17,6 +18,7 @@ export async function GET() {
 export async function POST(req: Request) {
   try {
     const body = (await req.json()) as { armed?: boolean; sizeUsd?: number; route?: "global" | "kr" };
+    if(!CONFIG.DRY_RUN&&(body.armed!==false||body.sizeUsd!==undefined||body.route!==undefined)&&(!process.env.EXEC_TOKEN||req.headers.get("x-exec-token")!==process.env.EXEC_TOKEN))return NextResponse.json({error:"EXEC_TOKEN 인증 필요"},{status:403});
     const cfg = setListingAuto(body);
     return NextResponse.json({ cfg, liveEnabled: process.env.LISTING_AUTO_LIVE === "true" });
   } catch (e) {

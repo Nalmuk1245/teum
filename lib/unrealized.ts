@@ -11,6 +11,8 @@
 // 꾸미면 게이트가 근거 없이 막힌다.
 
 import { setUnrealized, type Unrealized } from "./risk";
+import { CONFIG } from "./config";
+import { listingPositions } from "./listingPositions";
 import { venueTickerPx } from "./listingExit";
 
 export type Position = {
@@ -25,7 +27,7 @@ export function evaluate(positions: Position[], price: (p: Position) => number |
   for (const p of positions) {
     open += p.notionalUsd;
     const px = price(p);
-    if (px == null || !(px > 0)) { unpriced++; continue; }
+    if (px == null || !(px > 0) || (p.spotQty===0 && p.spotEntryUsd===null && p.hedgeQty===0) || (p.hedgeQty>0 && p.hedgeEntryUsd===null)) { unpriced++; continue; }
     const spot = p.spotEntryUsd != null ? p.spotQty * (px - p.spotEntryUsd) : 0;
     const hedge = p.hedgeEntryUsd != null ? p.hedgeQty * (p.hedgeEntryUsd - px) : 0;
     const x = spot + hedge;
@@ -40,18 +42,8 @@ async function snapshot(): Promise<Position[]> {
   const { riskPositions } = await import("./runEngine");
   const { recentListings } = await import("./listings");
   const out: Position[] = riskPositions().map((r) => ({ key: r.id, ...r }));
-  for (const p of recentListings()) {
-    const buys = (p.buys ?? []).filter((b) => ["binance", "bybit", "okx"].includes(b.where));
-    if (!buys.length) continue;
-    const q = (b: { qty: number | null; usd: number; price: number | null }) => b.qty ?? (b.price ? b.usd / b.price : 0);
-    const bought = buys.reduce((s, b) => s + q(b), 0);
-    const sold = (p.sells ?? []).reduce((s, b) => s + q(b), 0);
-    const qty = bought - sold;
-    if (!(qty > 1e-12) || !(bought > 0)) continue;
-    const usd = buys.reduce((s, b) => s + b.usd, 0);
-    const entry = usd / bought;
-    out.push({ key: `listing:${p.base}:${p.announcedAt}`, base: p.base, venue: buys[0].where, notionalUsd: qty * entry, spotQty: qty, spotEntryUsd: entry, hedgeQty: 0, hedgeEntryUsd: null });
-  }
+  const lots=listingPositions(recentListings(),CONFIG.DRY_RUN);
+  lots.forEach((p,i)=>out.push({key:`listing:${p.base}:${i}`,base:p.base,venue:p.where,notionalUsd:p.usd,spotQty:p.qty,spotEntryUsd:p.unknown?null:p.usd/p.qty,hedgeQty:0,hedgeEntryUsd:null}));
   return out;
 }
 
@@ -64,7 +56,7 @@ export async function refreshUnrealized(): Promise<Unrealized> {
   const positions = await snapshot();
   const prices = new Map<string, number | null>();
   await Promise.all([...new Set(positions.map((p) => `${p.venue ?? "binance"}:${p.base}`))].map(async (k) => {
-    const [venue, base] = k.split(":");
+    const cut=k.lastIndexOf(":"); const venue=k.slice(0,cut), base=k.slice(cut+1);
     prices.set(k, await venueTickerPx(venue, base));
   }));
   const { inFlightUsd } = await import("./runEngine");

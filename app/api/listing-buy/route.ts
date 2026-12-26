@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { CONFIG } from "@/lib/config";
 import { isKilled } from "@/lib/killswitch";
-import { checkEntry } from "@/lib/risk";
+import { checkEntry, reserveEntry, finishEntry } from "@/lib/risk";
 import { binanceSpot, bybitOrder, okxOrder } from "@/lib/orders";
 import { globalVenueFor, listingInfo, recordListingBuy, listingSlipGate } from "@/lib/listings";
 import { notifyNow } from "@/lib/telegram";
@@ -13,6 +13,7 @@ export const dynamic = "force-dynamic";
 // per-trade risk, EXEC_TOKEN in live). The KR sell comes later via the normal
 // kimchi flow once trading opens.
 export async function POST(req: Request) {
+  let reservation:string|null=null, unknown=false;
   try {
     const body = (await req.json().catch(() => ({}))) as { base?: string; sizeUsd?: number; venue?: string };
     const base = body.base?.toUpperCase();
@@ -61,20 +62,27 @@ export async function POST(req: Request) {
     const slip = await listingSlipGate(venue, base, sizeUsd);
     if (slip) return NextResponse.json({ ok: false, message: `슬리피지 게이트 — ${slip}` }, { status: 409 });
 
+    if(isKilled()) return NextResponse.json({ok:false,message:"킬 스위치 활성"},{status:423});
+    const reserved=reserveEntry(base,sizeUsd,"listing");
+    if("error" in reserved) return NextResponse.json({ok:false,message:reserved.error},{status:409});
+    reservation=reserved.id; unknown=true;
     const r =
       venue === "binance" ? await binanceSpot(base, "BUY", { quoteUsd: sizeUsd })
       : venue === "bybit" ? await bybitOrder(base, "BUY", { quoteUsd: sizeUsd })
       : await okxOrder(base, "BUY", { quoteUsd: sizeUsd });
 
     const info = listingInfo(base);
+    if (r.ok && !r.dryRun && !(r.filledQty && r.filledQty>0)) return NextResponse.json({ok:false,ambiguous:true,orderId:r.id,message:"주문 결과/체결 수량 대조 필요"},{status:409});
+    if (!r.ok && !r.ambiguous) unknown=false;
     if (r.ok) {
       // DRY sims report no fill — estimate from the live ticker so position
       // tracking (and the sell path) still works end-to-end in rehearsal.
       const qty = r.filledQty ?? (r.dryRun && price ? sizeUsd / price : null);
       recordListingBuy(base, {
-        where: venue, usd: sizeUsd, qty,
-        price: r.filledQty ? sizeUsd / r.filledQty : price, ts: Date.now(), dry: !!r.dryRun,
+        where: venue, usd: r.quoteFilled??sizeUsd, qty,
+        price: r.filledQty ? (r.quoteFilled??sizeUsd) / r.filledQty : price, ts: Date.now(), dry: !!r.dryRun, tx:r.id??undefined,
       });
+      unknown=false;
       if (!CONFIG.DRY_RUN) {
         void notifyNow(`✅ 상장따리 매수 — <b>${base}</b> $${sizeUsd} @ ${venue} (공지 ${info?.ageSec ?? "?"}s 전)`);
       }
@@ -82,5 +90,5 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: r.ok, dryRun: r.dryRun, venue, price, qty: r.filledQty ?? (r.dryRun && price ? sizeUsd / price : null), message: r.message });
   } catch (e) {
     return NextResponse.json({ ok: false, message: e instanceof Error ? e.message : "listing-buy failed" }, { status: 500 });
-  }
+  } finally { if(reservation) finishEntry(reservation,unknown,unknown?"상장 매수 결과 대조 필요":""); }
 }

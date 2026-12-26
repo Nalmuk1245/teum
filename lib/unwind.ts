@@ -25,6 +25,7 @@ export type UnwindResult = {
   pnlUsd: number;
   remainingQty: number; // after this unwind
   dryRun: boolean;
+  ambiguous?: boolean;
   log: string[];
 };
 
@@ -125,6 +126,7 @@ async function liveUnwind(opp: Opportunity, remainingQty: number, fractionIn: nu
   if (targetQty <= 0) throw new Error("청산 수량 0");
 
   // Proportional short close for this round's fills — delta-neutral per spec.
+  let bailout: string | null = null;
   const closeHedge = async (qty: number) => {
     if (qty <= 0 || !opp.hasPerp) return;
     const r = await binancePerp(opp.base, "CLOSE", qty);
@@ -133,6 +135,7 @@ async function liveUnwind(opp: Opportunity, remainingQty: number, fractionIn: nu
     // 장부에서 사라진다(시장가 폴백에 이미 있던 원칙을 여기에도).
     const closed = r.ok ? (r.filledQty && r.filledQty > 0 ? r.filledQty : 0) : 0;
     if (closed > 0) hedgeClosed += closed;
+    if (!r.ok || closed < qty * (1 - 1e-8)) bailout = "숏 청산 미완료 — 거래소 포지션 대조 필요";
     log.push(
       !r.ok ? `숏 청산 실패: ${r.message} — 수동 확인`
       : closed > 0 ? `숏 ${closed.toFixed(4)} 비례 청산${closed < qty ? ` (요청 ${qty.toFixed(4)} 중 부분)` : ""}`
@@ -182,8 +185,6 @@ async function liveUnwind(opp: Opportunity, remainingQty: number, fractionIn: nu
   // we could not confirm). Anything further — another limit, or the market
   // fallback — risks selling a quantity that order already sold. Stop touching
   // the position and hand it to a human.
-  let bailout: string | null = null;
-
   let left = targetQty;
   for (let round = 1; round <= ROUNDS && left > 0 && !bailout; round++) {
     // 락 갱신 — 한 라운드가 ~12초라 갱신하지 않으면 STALE_MS(30s)를 넘겨,
@@ -209,6 +210,7 @@ async function liveUnwind(opp: Opportunity, remainingQty: number, fractionIn: nu
       ? await binanceLimitSell(opp.base, left, ask)
       : await upbitLimitSell(opp.base, left, ask);
     if (!placed.ok || !placed.id) {
+      if (placed.ambiguous) bailout = "지정가 주문 결과 미확인";
       log.push(`지정가 등록 실패(${placed.message}) — 시장가 전환`);
       break;
     }
@@ -240,6 +242,7 @@ async function liveUnwind(opp: Opportunity, remainingQty: number, fractionIn: nu
       const after = await readFills(placed.id);
       if (after) {
         fin = after;
+        if (after.open) bailout = "취소 후 주문이 여전히 활성 — 추가 매도 금지";
       } else if (!cancelled) {
         // Unknown state and we could not cancel → do not touch the position.
         bailout = `R${round} 주문 상태 불명(조회·취소 모두 실패) — 거래소에서 직접 확인 후 수동 처리`;
@@ -259,7 +262,7 @@ async function liveUnwind(opp: Opportunity, remainingQty: number, fractionIn: nu
     const roundFilled = sold - roundStartSold;
     if (roundFilled > 0) {
       log.push(`R${round} 체결 ${roundFilled.toFixed(4)} / ${left.toFixed(4)}`);
-      await closeHedge(venue === "binance" ? await roundQty("perp", `${opp.base}USDT`, roundFilled) : roundFilled);
+      if (!bailout) await closeHedge(venue === "binance" ? await roundQty("perp", `${opp.base}USDT`, roundFilled) : roundFilled);
     }
     left = Math.max(0, targetQty - sold);
     if (bailout) log.push(bailout);
@@ -276,7 +279,7 @@ async function liveUnwind(opp: Opportunity, remainingQty: number, fractionIn: nu
     let est: Awaited<ReturnType<typeof estimateLegSlippage>> | "unavailable";
     try { est = await estimateLegSlippage(venue, sellLeg.symbol, "sell", { baseQty: left }); }
     catch { est = "unavailable"; }
-    if (est === "unavailable") {
+    if (est === "unavailable" || est == null) {
       log.push(`시장가 보류 — 호가 조회 실패 · 잔량 ${left.toFixed(4)} 헷지 유지로 보유 (모르는 호가에 시장가 안 냄)`);
     } else if (est && (est.slipPct > CONFIG.MAX_SLIPPAGE_PCT || !est.filled)) {
       log.push(`시장가 보류 — 예상 슬리피지 ${est.slipPct.toFixed(2)}% > 상한 ${CONFIG.MAX_SLIPPAGE_PCT}% · 잔량 ${left.toFixed(4)} 헷지 유지로 보유`);
@@ -289,15 +292,17 @@ async function liveUnwind(opp: Opportunity, remainingQty: number, fractionIn: nu
         // (`?? left`) over-closed the hedge when the fill was partial.
         const q = r.filledQty && r.filledQty > 0 ? r.filledQty : null;
         if (q == null) {
+          bailout = "시장가 실제 체결량 미확인";
           log.push(`시장가 매도됨(체결량 미확인) — 수동 확인 필요, 잔량/헷지 보정 필요`);
         } else {
           sold += q;
           if (r.quoteFilled) proceeds += r.quoteFilled;
           log.push(`잔량 ${q.toFixed(4)} 시장가 매도`);
-          await closeHedge(venue === "binance" ? await roundQty("perp", `${opp.base}USDT`, q) : q);
+          if (!bailout) await closeHedge(venue === "binance" ? await roundQty("perp", `${opp.base}USDT`, q) : q);
           left = Math.max(0, targetQty - sold);
         }
       } else {
+        if (r.ambiguous) bailout = "시장가 주문 결과 미확인";
         log.push(`시장가 매도 실패: ${r.message} — 잔량 ${left.toFixed(4)} 수동 처리`);
       }
     }
@@ -311,5 +316,5 @@ async function liveUnwind(opp: Opportunity, remainingQty: number, fractionIn: nu
   const newRemaining = Math.max(0, remainingQty - sold);
   log.push(`청산 완료 — 매도 ${sold.toFixed(4)} · 숏청산 ${hedgeClosed.toFixed(4)} · 남은 물량 ${newRemaining.toFixed(4)}`);
   if (bailout) log.push(`⚠ ${bailout}`);
-  return { ...final, remainingQty: newRemaining, dryRun: false, log };
+  return { ...final, remainingQty: newRemaining, dryRun: false, ambiguous: !!bailout, log };
 }

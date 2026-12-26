@@ -4,6 +4,9 @@
 
 import crypto from "crypto";
 import { CONFIG } from "./config";
+import { executionLedger } from "./executionLedger";
+import { isKilled } from "./killswitch";
+import { persistenceHealthy } from "./persist";
 import { acquireOrderSlot } from "./rateLimiter";
 
 export type OrderResult = {
@@ -83,14 +86,17 @@ async function binanceSigned(host: string, path: string, params: Record<string, 
   const res = await fetch(`https://${host}${path}?${q}&signature=${sig}`, {
     method: "POST", headers: { "X-MBX-APIKEY": key! }, cache: "no-store", signal: AbortSignal.timeout(10_000),
   });
-  return res.json();
+  if(res.status>=500) throw new Error("Binance HTTP "+res.status);
+  const j=await res.json();
+  if([-1006,-1007].includes(j?.code)) throw new Error("Binance execution status unknown");
+  return j;
 }
 
-export async function binanceSpot(base: string, side: "BUY" | "SELL", opts: { quoteUsd?: number; qty?: number }): Promise<OrderResult> {
+async function binanceSpotImpl(base: string, side: "BUY" | "SELL", opts: { quoteUsd?: number; qty?: number }): Promise<OrderResult> {
   if (CONFIG.DRY_RUN || !bnReady()) return sim(`Binance ${base} ${side} 현물`, bnReady());
   if (!(await acquireOrderSlot("binance"))) return { ok: false, dryRun: false, id: null, message: "주문 rate 한도 대기 — 다음 주기 재시도" };
   try {
-    const p: Record<string, string | number> = { symbol: `${base}USDT`, side, type: "MARKET" };
+    const p: Record<string, string | number> = { symbol: `${base}USDT`, side, type: "MARKET", newOrderRespType:"FULL" };
     if (side === "BUY" && opts.quoteUsd) p.quoteOrderQty = +opts.quoteUsd.toFixed(2);
     else if (opts.qty) p.quantity = await roundQty("spot", `${base}USDT`, opts.qty);
     const j = await binanceSigned("api.binance.com", "/api/v3/order", p);
@@ -105,14 +111,14 @@ export async function binanceSpot(base: string, side: "BUY" | "SELL", opts: { qu
 }
 
 // Perp short (open) / close (reduceOnly buy).
-export async function binancePerp(base: string, action: "SHORT" | "CLOSE", qty: number): Promise<OrderResult> {
+async function binancePerpImpl(base: string, action: "SHORT" | "CLOSE", qty: number): Promise<OrderResult> {
   if (CONFIG.DRY_RUN || !bnReady()) return sim(`Binance ${base} 선물 ${action}`, bnReady());
   // 헷지 다리도 같은 IP 한도를 먹는다 — 매수 직후 항상 발사되므로, 페이싱에서
   // 빠지면 rate limiter가 막으려던 상황(연속 주문 폭주)이 그대로 생긴다.
   if (!(await acquireOrderSlot("binance"))) return { ok: false, dryRun: false, id: null, message: "주문 rate 한도 대기 — 다음 주기 재시도" };
   try {
     const p: Record<string, string | number> = {
-      symbol: `${base}USDT`, type: "MARKET",
+      symbol: `${base}USDT`, type: "MARKET", newOrderRespType:"RESULT",
       quantity: await roundQty("perp", `${base}USDT`, qty),
       side: action === "SHORT" ? "SELL" : "BUY",
       ...(action === "CLOSE" ? { reduceOnly: "true" } : {}),
@@ -145,7 +151,7 @@ export async function binanceFuturesFree(): Promise<number | null> {
 // Place a LIMIT sell, poll fills, cancel — on Binance spot and Upbit. Bithumb
 // limit flow is not wired (live unwind on a bithumb leg fails fast upstream).
 
-export async function binanceLimitSell(base: string, qty: number, price: number): Promise<OrderResult> {
+async function binanceLimitSellImpl(base: string, qty: number, price: number): Promise<OrderResult> {
   if (CONFIG.DRY_RUN || !bnReady()) return sim(`Binance ${base} 지정가 매도 ${qty}@${price}`, bnReady());
   if (!(await acquireOrderSlot("binance"))) return { ok: false, dryRun: false, id: null, message: "주문 rate 한도 대기 — 다음 주기 재시도" };
   try {
@@ -192,7 +198,7 @@ export async function binanceCancelOrder(base: string, orderId: string): Promise
   }
 }
 
-export async function upbitLimitSell(base: string, volume: number, priceKrw: number): Promise<OrderResult> {
+async function upbitLimitSellImpl(base: string, volume: number, priceKrw: number): Promise<OrderResult> {
   const key = process.env.UPBIT_KEY, secret = process.env.UPBIT_SECRET;
   if (CONFIG.DRY_RUN || !key || !secret) return sim(`Upbit ${base} 지정가 매도 ${volume}@₩${priceKrw}`, !!(key && secret));
   if (!(await acquireOrderSlot("upbit"))) return { ok: false, dryRun: false, id: null, message: "주문 rate 한도 대기 — 다음 주기 재시도" };
@@ -308,7 +314,7 @@ export async function okxWithdrawTx(wdId: string): Promise<string | null> {
   }
 }
 
-export async function binanceWithdraw(base: string, network: string, address: string, amount: number, tag?: string): Promise<OrderResult> {
+async function binanceWithdrawImpl(base: string, network: string, address: string, amount: number, tag?: string): Promise<OrderResult> {
   if (CONFIG.DRY_RUN || !bnReady()) return sim(`Binance ${base} 출금 → ${address.slice(0, 10)}…${tag ? ` (tag:${tag})` : ""}`, bnReady());
   try {
     const j = await binanceSigned("api.binance.com", "/sapi/v1/capital/withdraw/apply", {
@@ -379,7 +385,8 @@ export async function coinBalance(venue: string, base: string): Promise<number |
         headers: { Authorization: `Bearer ${upbitJwt(key, secret, "")}` }, cache: "no-store", signal: AbortSignal.timeout(6000),
       });
       const rows = (await res.json()) as Array<{ currency: string; balance: string; locked: string }>;
-      const a = Array.isArray(rows) ? rows.find((x) => x.currency === base) : null;
+      if(!res.ok || !Array.isArray(rows)) return null;
+      const a = rows.find((x) => x.currency === base);
       return a ? Number(a.balance) + Number(a.locked) : 0;
     }
     if (venue === "binance") {
@@ -397,7 +404,7 @@ export async function coinBalance(venue: string, base: string): Promise<number |
       const key = process.env.BITHUMB_KEY, secret = process.env.BITHUMB_SECRET;
       if (!key || !secret) return null;
       const j = await bithumbSigned("/info/balance", { order_currency: base, payment_currency: "KRW" });
-      if (j.status !== "0000" || !j.data) return 0;
+      if (j.status !== "0000" || !j.data) return null;
       const avail = Number(j.data[`available_${base.toLowerCase()}`] ?? 0);
       const inuse = Number(j.data[`in_use_${base.toLowerCase()}`] ?? 0);
       return avail + inuse;
@@ -408,7 +415,7 @@ export async function coinBalance(venue: string, base: string): Promise<number |
   }
 }
 
-export async function upbitOrder(base: string, side: "bid" | "ask", opts: { volume?: number; priceKrw?: number }): Promise<OrderResult> {
+async function upbitOrderImpl(base: string, side: "bid" | "ask", opts: { volume?: number; priceKrw?: number }): Promise<OrderResult> {
   const key = process.env.UPBIT_KEY, secret = process.env.UPBIT_SECRET;
   if (CONFIG.DRY_RUN || !key || !secret) return sim(`Upbit ${base} ${side === "ask" ? "매도" : "매수"}`, !!(key && secret));
   if (!(await acquireOrderSlot("upbit"))) return { ok: false, dryRun: false, id: null, message: "주문 rate 한도 대기 — 다음 주기 재시도" };
@@ -437,7 +444,7 @@ export async function upbitOrder(base: string, side: "bid" | "ask", opts: { volu
   }
 }
 
-export async function upbitWithdraw(base: string, netType: string, address: string, amount: number, tag?: string): Promise<OrderResult> {
+async function upbitWithdrawImpl(base: string, netType: string, address: string, amount: number, tag?: string): Promise<OrderResult> {
   const key = process.env.UPBIT_KEY, secret = process.env.UPBIT_SECRET;
   if (CONFIG.DRY_RUN || !key || !secret) return sim(`Upbit ${base} 출금 → ${address.slice(0, 10)}…`, !!(key && secret));
   try {
@@ -476,7 +483,7 @@ async function bithumbSigned(endpoint: string, params: Record<string, string>) {
   return res.json();
 }
 
-export async function bithumbOrder(base: string, side: "bid" | "ask", units: number): Promise<OrderResult> {
+async function bithumbOrderImpl(base: string, side: "bid" | "ask", units: number): Promise<OrderResult> {
   const key = process.env.BITHUMB_KEY, secret = process.env.BITHUMB_SECRET;
   const label = side === "ask" ? "매도" : "매수";
   if (CONFIG.DRY_RUN || !key || !secret) return sim(`Bithumb ${base} ${label}`, !!(key && secret));
@@ -528,7 +535,7 @@ async function bithumbOrderFill(base: string, orderId: string, side: "bid" | "as
   return null;
 }
 
-export async function bithumbWithdraw(base: string, netType: string, address: string, amount: number, tag?: string): Promise<OrderResult> {
+async function bithumbWithdrawImpl(base: string, netType: string, address: string, amount: number, tag?: string): Promise<OrderResult> {
   const key = process.env.BITHUMB_KEY, secret = process.env.BITHUMB_SECRET;
   if (CONFIG.DRY_RUN || !key || !secret) return sim(`Bithumb ${base} 출금 → ${address.slice(0, 10)}…`, !!(key && secret));
   try {
@@ -672,10 +679,11 @@ async function bybitSigned(method: "GET" | "POST", path: string, params: Record<
   if (method === "GET") url += `?${payload}`;
   else { headers["Content-Type"] = "application/json"; init.body = payload; }
   const res = await fetch(url, init);
+  if(method==="POST"&&res.status>=500) throw new Error("Bybit HTTP "+res.status);
   return res.json();
 }
 
-export async function bybitOrder(base: string, side: "BUY" | "SELL", opts: { quoteUsd?: number; qty?: number }): Promise<OrderResult> {
+async function bybitOrderImpl(base: string, side: "BUY" | "SELL", opts: { quoteUsd?: number; qty?: number }): Promise<OrderResult> {
   const key = process.env.BYBIT_KEY, secret = process.env.BYBIT_SECRET;
   const label = side === "SELL" ? "매도" : "매수";
   if (CONFIG.DRY_RUN || !key || !secret) return sim(`Bybit ${base} ${label}`, !!(key && secret));
@@ -733,7 +741,7 @@ async function bybitOrderFill(base: string, orderId: string): Promise<{ filledQt
   return null;
 }
 
-export async function bybitWithdraw(base: string, chain: string, address: string, amount: number, tag?: string): Promise<OrderResult> {
+async function bybitWithdrawImpl(base: string, chain: string, address: string, amount: number, tag?: string): Promise<OrderResult> {
   const key = process.env.BYBIT_KEY, secret = process.env.BYBIT_SECRET;
   if (CONFIG.DRY_RUN || !key || !secret) return sim(`Bybit ${base} 출금 → ${address.slice(0, 10)}…`, !!(key && secret));
   try {
@@ -764,10 +772,11 @@ async function okxSigned(method: "GET" | "POST", path: string, body?: Record<str
     body: method === "POST" ? bodyStr : undefined,
     cache: "no-store", signal: AbortSignal.timeout(10_000),
   });
+  if(method==="POST"&&res.status>=500) throw new Error("OKX HTTP "+res.status);
   return res.json();
 }
 
-export async function okxOrder(base: string, side: "BUY" | "SELL", opts: { quoteUsd?: number; qty?: number }): Promise<OrderResult> {
+async function okxOrderImpl(base: string, side: "BUY" | "SELL", opts: { quoteUsd?: number; qty?: number }): Promise<OrderResult> {
   const key = process.env.OKX_KEY, secret = process.env.OKX_SECRET, pass = process.env.OKX_PASSPHRASE;
   const label = side === "SELL" ? "매도" : "매수";
   if (CONFIG.DRY_RUN || !key || !secret || !pass) return sim(`OKX ${base} ${label}`, !!(key && secret && pass));
@@ -834,7 +843,7 @@ async function okxWithdrawFee(base: string, chain: string): Promise<number | nul
   }
 }
 
-export async function okxWithdraw(base: string, chain: string, address: string, amount: number, tag?: string): Promise<OrderResult> {
+async function okxWithdrawImpl(base: string, chain: string, address: string, amount: number, tag?: string): Promise<OrderResult> {
   const key = process.env.OKX_KEY, secret = process.env.OKX_SECRET, pass = process.env.OKX_PASSPHRASE;
   if (CONFIG.DRY_RUN || !key || !secret || !pass) return sim(`OKX ${base} 출금 → ${address.slice(0, 10)}…`, !!(key && secret && pass));
   try {
@@ -858,3 +867,40 @@ export async function okxWithdraw(base: string, chain: string, address: string, 
     return inflightFail(e, "출금");
   }
 }
+
+
+// Every live exchange mutation is journaled before transmission, including
+// callers outside runEngine (auto-sell, manual listing, direct withdrawals).
+// Unknown responses freeze further automated submissions until reconciliation.
+function journalOrder<A extends [string,...unknown[]]>(name:string,impl:(...args:A)=>Promise<OrderResult>,needsFill:boolean):(...args:A)=>Promise<OrderResult>{
+  return async (...args:A)=>{
+    if(CONFIG.DRY_RUN)return impl(...args);
+    let id:string|null=null;
+    try{
+      const ledger=executionLedger();
+      if(isKilled()||!persistenceHealthy()||ledger.unresolved(false).length)return {ok:false,dryRun:false,id:null,message:"킬 스위치/거래 원장 미확인 — 주문 차단"};
+      id=ledger.beginAction(`exchange:${name}:${args[0]}`,false);
+      const r=await impl(...args);
+      if(r.dryRun){ledger.completeAction(id,"rejected",null,"라이브 키 없음");return {...r,ok:false,dryRun:false,message:"라이브 거래 키 없음 — 주문 차단"};}
+      const unknown=!!r.ambiguous||(r.ok&&needsFill&&!(r.filledQty&&r.filledQty>0));
+      ledger.completeAction(id,unknown?"unknown":r.ok?"confirmed":"rejected",r.id,r.message);
+      return unknown?{...r,ok:false,ambiguous:true,message:`${r.message} · 체결/주문 대조 필요`}:r;
+    }catch(e){
+      if(id)try{executionLedger().completeAction(id,"unknown",null,String(e));}catch{}
+      return {ok:false,dryRun:false,id:null,ambiguous:!!id,message:"거래 원장/주문 오류: "+String(e)};
+    }
+  };
+}
+export const binanceSpot=journalOrder("binanceSpot",binanceSpotImpl,true);
+export const binancePerp=journalOrder("binancePerp",binancePerpImpl,true);
+export const binanceLimitSell=journalOrder("binanceLimitSell",binanceLimitSellImpl,false);
+export const upbitLimitSell=journalOrder("upbitLimitSell",upbitLimitSellImpl,false);
+export const binanceWithdraw=journalOrder("binanceWithdraw",binanceWithdrawImpl,false);
+export const upbitOrder=journalOrder("upbitOrder",upbitOrderImpl,true);
+export const upbitWithdraw=journalOrder("upbitWithdraw",upbitWithdrawImpl,false);
+export const bithumbOrder=journalOrder("bithumbOrder",bithumbOrderImpl,true);
+export const bithumbWithdraw=journalOrder("bithumbWithdraw",bithumbWithdrawImpl,false);
+export const bybitOrder=journalOrder("bybitOrder",bybitOrderImpl,true);
+export const bybitWithdraw=journalOrder("bybitWithdraw",bybitWithdrawImpl,false);
+export const okxOrder=journalOrder("okxOrder",okxOrderImpl,true);
+export const okxWithdraw=journalOrder("okxWithdraw",okxWithdrawImpl,false);

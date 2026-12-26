@@ -21,6 +21,7 @@ export type BtEpisode = {
   kind: string; base: string; buy: string; sell: string;
   startTs: number; endTs: number;
   curve: [number, number][]; // [ts, net%]
+  samples?: Record<number,{capUsd:number|null;etaMin:number|null;executable:boolean;hedged:boolean}>;
   capUsd: number | null; etaMin: number | null; executable: boolean;
 };
 export type BtParams = {
@@ -29,9 +30,12 @@ export type BtParams = {
   /** 진입 순수익이 이 % 이상이면 제외 — 입출금 정지나 같은 티커의 다른 토큰일 가능성이 크다.
    *  (전체 기록 기준: 이것 없이 +$2,902 중 +$2,051이 10% 넘는 갭에서 나왔다.) 0 = 제외 안 함. */
   excludeAbovePct?: number;
+  capitalUsd?:number;
+  strictData?:boolean;
+  maxSampleGapSec?:number;
 };
 export type BtTrade = {
-  base: string; kind: string; route: string; entryTs: number;
+  base: string; kind: string; route: string; entryTs: number; exitTs:number;
   entryNet: number; exitNet: number; sizeUsd: number; profitUsd: number; estimated: boolean;
 };
 export type BtResult = {
@@ -40,6 +44,7 @@ export type BtResult = {
   excluded: number;
   totalUsd: number; avgExitNet: number | null; medianExitNet: number | null; avgEntryNet: number | null;
   estimated: number; spanDays: number;
+  capitalSkipped:number; strictData:boolean;
   byKind: Record<string, { trades: number; totalUsd: number; wins: number }>;
   best: BtTrade[]; worst: BtTrade[];
 };
@@ -55,6 +60,7 @@ export function simulateOne(e: BtEpisode, p: BtParams): BtTrade | null {
   let entryIdx = -1;
   for (let i = 0; i < c.length; i++) {
     const [ts, net] = c[i];
+    if(p.strictData && i>0 && ts-c[i-1][0]>(p.maxSampleGapSec??45)*1000)streakStart=null;
     if (net >= p.minNet) {
       if (streakStart == null) streakStart = ts;
       if (ts - streakStart >= p.minHeldSec * 1000) { entryIdx = i; break; }
@@ -63,20 +69,30 @@ export function simulateOne(e: BtEpisode, p: BtParams): BtTrade | null {
   if (entryIdx < 0) return null;
   const [entryTs, entryNet] = c[entryIdx];
   if (p.excludeAbovePct && entryNet >= p.excludeAbovePct) return null;
-  const arrive = entryTs + (e.etaMin ?? 10) * 60_000;
+  const sample=e.samples?.[entryTs];
+  if(p.strictData&&(!sample||!sample.executable||!sample.hedged||!(sample.capUsd&&sample.capUsd>0)||sample.etaMin==null))return null;
+  const arrive = entryTs + (sample?.etaMin??e.etaMin ?? 10) * 60_000;
   const after = c.find(([ts]) => ts >= arrive);
+  if(p.strictData&&(!after||after[0]-arrive>(p.maxSampleGapSec??45)*1000))return null;
   const exitNet = after ? after[1] : c[c.length - 1][1];
-  const sizeUsd = Math.max(0, Math.min(p.sizeUsd, e.capUsd ?? p.sizeUsd));
+  const sizeUsd = Math.max(0, Math.min(p.sizeUsd, sample?.capUsd??e.capUsd ?? p.sizeUsd));
   return {
     base: e.base, kind: e.kind, route: `${e.buy}→${e.sell}`, entryTs,
-    entryNet: r2(entryNet), exitNet: r2(exitNet), sizeUsd: r2(sizeUsd),
+    exitTs:after?.[0]??arrive,entryNet: r2(entryNet), exitNet: r2(exitNet), sizeUsd: r2(sizeUsd),
     profitUsd: r2((sizeUsd * exitNet) / 100), estimated: !after,
   };
 }
 
 export function runBacktest(eps: BtEpisode[], p: BtParams): BtResult {
-  const pool = eps.filter((e) => p.kinds.includes(e.kind) && (!p.executableOnly || e.executable));
-  const trades = pool.map((e) => simulateOne(e, p)).filter((t): t is BtTrade => !!t);
+  const pool = eps.filter((e) => p.kinds.includes(e.kind) && (!p.executableOnly || e.executable || p.strictData));
+  const candidates=pool.map(e=>simulateOne(e,p)).filter((t):t is BtTrade=>!!t).sort((a,b)=>a.entryTs-b.entryTs||b.entryNet-a.entryNet);
+  const trades:BtTrade[]=[],active:BtTrade[]=[];
+  let capitalSkipped=0;
+  for(const t of candidates){
+    for(let i=active.length-1;i>=0;i--)if(active[i].exitTs<=t.entryTs)active.splice(i,1);
+    if(p.capitalUsd!==undefined&&(active.some(a=>a.base===t.base)||active.reduce((a,x)=>a+x.sizeUsd,0)+t.sizeUsd>p.capitalUsd)){capitalSkipped++;continue;}
+    trades.push(t);active.push(t);
+  }
   const excluded = p.excludeAbovePct ? pool.map((e) => simulateOne(e, { ...p, excludeAbovePct: 0 })).filter((t) => t && t.entryNet >= p.excludeAbovePct!).length : 0;
   const byKind: BtResult["byKind"] = {};
   for (const t of trades) {
@@ -93,7 +109,7 @@ export function runBacktest(eps: BtEpisode[], p: BtParams): BtResult {
     avgExitNet: exits.length ? r2(exits.reduce((s, x) => s + x, 0) / exits.length) : null,
     medianExitNet: med(exits),
     avgEntryNet: trades.length ? r2(trades.reduce((s, t) => s + t.entryNet, 0) / trades.length) : null,
-    estimated: trades.filter((t) => t.estimated).length,
+    estimated: trades.filter((t) => t.estimated).length, capitalSkipped,strictData:!!p.strictData,
     spanDays: ts.length ? r2((Math.max(...ts) - Math.min(...ts)) / 86_400_000) : 0,
     byKind, best: sorted.slice(0, 8), worst: sorted.slice(-5).reverse(),
   };
@@ -112,6 +128,7 @@ async function readFile(file: string): Promise<BtEpisode[]> {
       out.push({
         kind: r.kind, base: r.base, buy: r.buyVenue, sell: r.sellVenue, startTs: r.startTs, endTs: r.endTs,
         curve: (r.curve ?? []).map((p) => [p[0], p[1]] as [number, number]),
+        samples:Object.fromEntries((r.curve??[]).filter(p=>p[4]&&typeof p[4]==="object").map(p=>[p[0],p[4]])) as BtEpisode["samples"],
         capUsd: r.atPeak?.depth?.maxSizeUsd ?? r.atPeak?.notionalCapUsd ?? null,
         etaMin: r.atPeak?.etaMin ?? null, executable: !!r.atPeak?.executable,
       });
