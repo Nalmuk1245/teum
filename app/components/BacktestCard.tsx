@@ -9,7 +9,7 @@ import { useEffect, useState } from "react";
 type Trade = { base: string; kind: string; route: string; entryTs: number; entryNet: number; exitNet: number; sizeUsd: number; profitUsd: number; estimated: boolean };
 type Gap = {
   episodes: number; eligible: number; trades: number; wins: number; totalUsd: number; excluded: number;
-  avgExitNet: number | null; medianExitNet: number | null; avgEntryNet: number | null; estimated: number; spanDays: number;
+  avgExitNet: number | null; medianExitNet: number | null; avgEntryNet: number | null; estimated: number; spanDays: number; capitalSkipped?:number;strictData?:boolean;
   byKind: Record<string, { trades: number; totalUsd: number; wins: number }>; best: Trade[]; worst: Trade[];
 };
 type Cell = { minNet: number; minHeldSec: number; trades: number; totalUsd: number; winRate: number | null; medianExitNet: number | null; perTradeUsd: number | null };
@@ -27,6 +27,8 @@ export function BacktestCard() {
   const [minNet, setMinNet] = useState("0.8");
   const [minHeld, setMinHeld] = useState("60");
   const [size, setSize] = useState("300");
+  const [capital,setCapital]=useState("15000");
+  const [strict,setStrict]=useState(true);
   const [kinds, setKinds] = useState<string[]>(["kimchi", "cross-cex"]);
   const [exec, setExec] = useState(false);
   const [dropBig, setDropBig] = useState(true);
@@ -38,7 +40,7 @@ export function BacktestCard() {
   const runSweep = async () => {
     setSwBusy(true);
     try {
-      const q = new URLSearchParams({ size, kinds: kinds.join(","), exec: exec ? "1" : "0", scope, maxEntry: dropBig ? "10" : "0", sweep: "1" });
+      const q = new URLSearchParams({ capital,strict:strict?"1":"0",size, kinds: kinds.join(","), exec: exec ? "1" : "0", scope, maxEntry: dropBig ? "10" : "0", sweep: "1" });
       const j = await (await fetch(`/api/backtest?${q}`, { cache: "no-store" })).json();
       setSw(j.sweep ?? null);
     } catch { /* */ } finally { setSwBusy(false); }
@@ -48,7 +50,7 @@ export function BacktestCard() {
   const run = async () => {
     setBusy(true); setErr(null);
     try {
-      const q = new URLSearchParams({ minNet, minHeld, size, kinds: kinds.join(","), exec: exec ? "1" : "0", scope, maxEntry: dropBig ? "10" : "0" });
+      const q = new URLSearchParams({ capital,strict:strict?"1":"0",minNet, minHeld, size, kinds: kinds.join(","), exec: exec ? "1" : "0", scope, maxEntry: dropBig ? "10" : "0" });
       const j = await (await fetch(`/api/backtest?${q}`, { cache: "no-store" })).json();
       if (!j.gap) throw new Error(j.error ?? "실패");
       setRes(j);
@@ -68,6 +70,7 @@ export function BacktestCard() {
         <label style={{ display: "flex", flexDirection: "column", gap: 3 }}><span style={CAP}>최소 순수익 %</span><input style={INP} value={minNet} onChange={(e) => setMinNet(e.target.value)} /></label>
         <label style={{ display: "flex", flexDirection: "column", gap: 3 }}><span style={CAP}>최소 지속 초</span><input style={INP} value={minHeld} onChange={(e) => setMinHeld(e.target.value)} /></label>
         <label style={{ display: "flex", flexDirection: "column", gap: 3 }}><span style={CAP}>규모 $</span><input style={INP} value={size} onChange={(e) => setSize(e.target.value)} /></label>
+        <label style={{ display:"flex",flexDirection:"column",gap:3 }}><span style={CAP}>총 자본 $</span><input style={INP} value={capital} onChange={e=>setCapital(e.target.value)}/></label>
         <label style={{ display: "flex", flexDirection: "column", gap: 3 }}><span style={CAP}>기간</span>
           <select style={INP} value={scope} onChange={(e) => setScope(e.target.value as "recent" | "all")}><option value="recent">최근 파일</option><option value="all">전체 기록</option></select>
         </label>
@@ -84,6 +87,7 @@ export function BacktestCard() {
         <label style={{ display: "inline-flex", gap: 4, alignItems: "center", cursor: "pointer" }} title="진입 순수익 10% 이상은 대개 입출금 정지나 같은 티커의 다른 토큰이다 — 끄면 그 '유령 수익'이 결과를 지배한다">
           <input type="checkbox" checked={dropBig} onChange={(e) => setDropBig(e.target.checked)} />10% 넘는 갭 제외
         </label>
+        <label style={{display:"inline-flex",gap:4,alignItems:"center"}}><input type="checkbox" checked={strict} onChange={e=>setStrict(e.target.checked)}/>엄격한 시점 데이터</label>
         <span style={{ flex: 1 }} />
         <button type="button" onClick={() => void run()} disabled={busy}
           style={{ border: "none", borderRadius: 8, padding: "6px 14px", background: "var(--brand)", color: "var(--brand-ink)", fontWeight: 700, fontSize: 12, cursor: "pointer" }}>{busy ? "계산 중…" : "돌려보기"}</button>
@@ -109,7 +113,7 @@ export function BacktestCard() {
           </div>
           <div style={{ fontSize: 11, color: "var(--text-mute)", marginTop: 6, lineHeight: 1.5 }}>
             에피소드 {g.episodes.toLocaleString()}개({g.spanDays}일) 중 조건 맞는 {g.eligible.toLocaleString()}개 → 진입 {g.trades}건{g.excluded > 0 && <> (10% 넘는 갭 {g.excluded}건 제외 — 입출금 정지·다른 토큰 의심)</>}.
-            청산은 진입 + 전송 ETA 시점의 순수익(헷지 가정). {g.estimated > 0 && <>그중 {g.estimated}건은 도착 전에 갭이 끝나 마지막 값으로 추정. </>}
+            청산은 진입 + 전송 ETA 시점의 순수익(헷지 가정). {g.strictData?"엄격 모드: 진입 시 호가·게이트·헷지 데이터가 없거나 도착 관측이 없으면 제외. ":"과거 피크 자료를 포함한 추정 모드. "} {g.capitalSkipped? `자본 제약으로 ${g.capitalSkipped}건 제외. `:""} {g.estimated > 0 && <>그중 {g.estimated}건은 도착 전에 갭이 끝나 마지막 값으로 추정. </>}
             규모는 그때 잡을 수 있던 호가 한도로 자름.
           </div>
           {Object.keys(g.byKind).length > 1 && (

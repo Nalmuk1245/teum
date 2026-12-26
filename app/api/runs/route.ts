@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import type { Opportunity } from "@/lib/types";
 import type { AutoLevel } from "@/lib/execPlan";
+import { getScan } from "@/lib/scanCache";
 import { CONFIG } from "@/lib/config";
 import { snapshot, startRun, confirmRun, retryRun, cancelRun, clearFinished, unwindRun, setEngineKill } from "@/lib/runEngine";
 
@@ -28,7 +29,7 @@ export async function POST(req: Request) {
   try {
     const body = (await req.json()) as Action;
     if (!body?.action) return NextResponse.json({ error: "action 필요" }, { status: 400 });
-    if (!CONFIG.DRY_RUN && MONEY_ACTIONS.has(body.action)) {
+    if (!CONFIG.DRY_RUN && (MONEY_ACTIONS.has(body.action)||(body.action==="kill"&&body.killed===false)||(body.action==="cancel"&&body.force===true))) {
       const token = process.env.EXEC_TOKEN;
       if (!token) return NextResponse.json({ error: "라이브 모드에는 EXEC_TOKEN 설정 필수" }, { status: 403 });
       if (req.headers.get("x-exec-token") !== token) {
@@ -37,11 +38,18 @@ export async function POST(req: Request) {
     }
     switch (body.action) {
       case "start": {
-        if (!body.opp || !(body.sizeUsd > 0)) return NextResponse.json({ error: "opp + sizeUsd 필요" }, { status: 400 });
-        const r = startRun({ opp: body.opp, sizeUsd: body.sizeUsd, hedge: !!body.hedge, autoLevel: body.autoLevel ?? "manual" });
+        if (!body.opp || !Number.isFinite(body.sizeUsd) || !(body.sizeUsd > 0) || !["manual","beforeWithdraw","beforeSell","auto"].includes(body.autoLevel??"manual")) return NextResponse.json({ error: "opp + sizeUsd 필요" }, { status: 400 });
+        let opp=body.opp;
+        if(!CONFIG.DRY_RUN){
+          const scan=await getScan();
+          const found=scan.opps.find(o=>o.id===opp.id&&!o.mock&&o.executable);
+          if(!found||Date.now()-scan.ts>120_000)return NextResponse.json({error:"서버 기회 없음/만료"},{status:409});
+          opp=found;
+        }
+        const r = startRun({ opp, sizeUsd: body.sizeUsd, hedge: !!body.hedge, autoLevel: body.autoLevel ?? "manual" });
         return NextResponse.json("error" in r ? { error: r.error } : { id: r.id, ...snapshot() });
       }
-      case "confirm": confirmRun(body.id); break;
+      case "confirm": if(!confirmRun(body.id))return NextResponse.json({error:"승인 가능한 런 아님"},{status:409}); break;
       // retry/cancel can now REFUSE (rolled-back run, ambiguous step, position
       // still open) — surface the reason instead of silently doing nothing.
       case "retry": {
@@ -60,7 +68,7 @@ export async function POST(req: Request) {
         if ("error" in r) return NextResponse.json({ error: r.error, ...snapshot() }, { status: 409 });
         break;
       }
-      case "kill": setEngineKill(!!body.killed); break;
+      case "kill": if(typeof body.killed!=="boolean")return NextResponse.json({error:"killed boolean 필요"},{status:400}); setEngineKill(body.killed); break;
       default: return NextResponse.json({ error: "알 수 없는 action" }, { status: 400 });
     }
     return NextResponse.json(snapshot());

@@ -11,8 +11,8 @@ import { venueNetCode } from "./transfers";
 import type { OrderResult } from "./orders";
 import { binanceSpot, binancePerp, binanceFuturesFree, binanceWithdraw, binanceWithdrawTx, upbitOrder, upbitWithdraw, upbitWithdrawTx, bithumbOrder, bithumbWithdraw, bybitOrder, bybitWithdraw, bybitWithdrawTx, okxOrder, okxWithdraw, okxWithdrawTx, checkDeposit } from "./orders";
 import { resolveWalletAsset } from "./tokens";
-import { dexConfigured, approveDex, swapDex, CEXDEX_CHAINS, allTokens, QUOTE_STABLES } from "./dex";
-import { sendRawEvmTx } from "./wallet";
+import { dexConfigured, approveDex, swapDex, CEXDEX_CHAINS, allTokens, QUOTE_STABLES, rawAmount } from "./dex";
+import { sendRawEvmTx, confirmedTokenDelta } from "./wallet";
 import { isKilled } from "./killswitch";
 import { acquireSellWait, releaseSell } from "./sellLock";
 import { checkEntry, recordPnl } from "./risk";
@@ -282,6 +282,7 @@ export async function runStep(
         const est = await estimateLegSlippage(buy.venue, buy.symbol, "buy", {
           quoteAmount: buy.quote === "KRW" ? qty * (buy.price || 0) : sizeUsd,
         });
+        if (!est) return guard("호가 조회 실패 — 주문 차단");
         if (est && (est.slipPct > CONFIG.MAX_SLIPPAGE_PCT || !est.filled)) {
           rec(null); // 주문 직전 중단 — okPct가 100%로 고정되지 않게 실패로 남긴다
           return guard(`매수 슬리피지 ${est.slipPct.toFixed(2)}% > 상한 ${CONFIG.MAX_SLIPPAGE_PCT}% — 중단`);
@@ -335,12 +336,13 @@ export async function runStep(
       if (dry) return { ok: true, dryRun: true, message: "DEX 승인 (모의)" };
       if (!dexConfigured()) return guard("OKX_WEB3 키 없음 — DEX 실행 불가");
       const dexLeg = opp.legs.find((l) => l.venue === "dex");
-      const { chainKey, token } = await dexTarget(opp, dexLeg);
-      if (!chainKey || !token) return guard("DEX 토큰/체인 미확인 — 승인 차단");
-      const ap = await approveDex(chainKey, token.address, "115792089237316195423570985008687907853269984665640564039457584007913129639935");
+      const { chainKey, token, stable } = await dexTarget(opp, dexLeg);
+      if (!chainKey || !token || !stable) return guard("DEX 토큰/체인 미확인 — 승인 차단");
+      const input=dexLeg?.side==="buy"?stable:token;
+      const ap=await approveDex(chainKey,input.address,rawAmount(dexLeg?.side==="buy"?sizeUsd:qty,input.decimals).toString());
       if (!ap) return fail("approve 캘리데이터 조회 실패");
-      const res = await sendRawEvmTx({ chain: chainKey, to: ap.to, data: ap.data }, [ap.to]);
-      return { ok: res.ok, dryRun: res.dryRun, message: `DEX 승인 · ${res.message}`, tx: res.hash ? txInfo(chainLabelOf(chainKey), res.hash, res.dryRun) : undefined };
+      const res = await sendRawEvmTx({ chain: chainKey, to: ap.to, data: ap.data }, [ap.to],0n,"approve");
+      return { ok: res.ok, dryRun: res.dryRun, ambiguous:res.ambiguous, message: `DEX 승인 · ${res.message}`, tx: res.hash ? txInfo(chainLabelOf(chainKey), res.hash, res.dryRun) : undefined };
     }
     case "swap": {
       // cex-dex DEX leg: OKX swap calldata → wallet signs (router whitelisted,
@@ -365,17 +367,15 @@ export async function runStep(
       // nominal estimate. `swap.toAmount` is the router's quoted output (base
       // units); the on-chain receive is ≥ minReceive, so treat it as an estimate
       // and let the deposit/receive check correct it.
-      const outRaw = Number(swap.toAmount ?? 0);
-      const outQty = dexBuys && outRaw > 0 ? outRaw / 10 ** to.decimals : undefined;
-      // Failed WITH a hash = it was broadcast; the outcome is unknown and a
-      // retry would swap twice. Failed without a hash = never left, safe.
-      const ambiguous = !res.ok && !!res.hash;
-      return {
-        ok: res.ok, dryRun: res.dryRun, ambiguous,
-        message: `DEX 스왑 · ${res.message}`,
-        filledQty: outQty && outQty > 0 ? outQty : undefined,
-        tx: res.hash ? txInfo(chainLabelOf(chainKey), res.hash, res.dryRun) : undefined,
-      };
+      const delta=res.ok&&res.hash?await confirmedTokenDelta(chainKey,res.hash,to.address,walletAddr,to.decimals):null;
+      const actual=delta!=null&&delta>0?delta:null;
+      const ambiguous=!!res.ambiguous||(!res.ok&&!!res.hash)||(res.ok&&actual===null);
+      return {ok:res.ok&&!ambiguous,dryRun:res.dryRun,ambiguous,
+        message:`DEX 스왑 · ${res.message}${ambiguous?" · 실제 수령량 대조 필요":""}`,
+        filledQty:dexBuys?actual??undefined:undefined,
+        fill:actual!=null?{qty:dexBuys?actual:qty,quote:dexBuys?sizeUsd:actual,ccy:"USDT"}:undefined,
+        tx:res.hash?txInfo(chainLabelOf(chainKey),res.hash,res.dryRun):undefined};
+
     }
     case "hedge": {
       // Hedge the ARRIVAL quantity, not the bought quantity — taker fee (base-
@@ -544,7 +544,7 @@ export async function runStep(
         ok: res.ok, dryRun: res.dryRun,
         // Broadcast but unconfirmed → ambiguous: never re-send, a human checks
         // the explorer. Never broadcast → safe to treat as a clean failure.
-        ambiguous: !res.ok && !!res.hash,
+        ambiguous: !!res.ambiguous || (!res.ok && !!res.hash),
         message: `개인지갑 → ${destVenue} 송금 · ${res.message}${noteAddr}`,
         tx: txInfo(opp.transfer?.network?.chain, res.hash, res.dryRun),
       };
@@ -589,6 +589,7 @@ export async function runStep(
       };
       if (!dry) {
         const est = await estimateLegSlippage(sell.venue, sell.symbol, "sell", { baseQty: qty });
+        if (!est) return guard("호가 조회 실패 — 주문 차단");
         if (est && (est.slipPct > CONFIG.MAX_SLIPPAGE_PCT || !est.filled)) {
           rec(null); // 주문 직전 중단 — okPct가 100%로 고정되지 않게 실패로 남긴다
           return guard(`매도 슬리피지 ${est.slipPct.toFixed(2)}% > 상한 ${CONFIG.MAX_SLIPPAGE_PCT}% — 중단`);
@@ -745,6 +746,7 @@ async function undoStep(stepId: StepId, opp: Opportunity, qty: number, hedgeQty?
           `⚠ <b>${opp.base}</b> 롤백 보류 — 호가 조회 실패, 시장가 안 냄 · 수동 처리 필요 (수량 ${qty.toFixed(6)})`);
         return { ok: false, dryRun: false, message: `롤백 보류: 호가 조회 실패 (${e instanceof Error ? e.message : "?"}) — 수동 처리 (텔레그램 발송)` };
       }
+      if (!est) return {ok:false,dryRun:false,message:"롤백 호가 미확인 — 주문 차단"};
       if (est && (est.slipPct > CONFIG.MAX_SLIPPAGE_PCT || !est.filled)) {
         void notify(`rollback-hold:${opp.base}`,
           `⚠ <b>${opp.base}</b> 롤백 보류 — 예상 슬리피지 ${est.slipPct.toFixed(2)}% > 상한 ${CONFIG.MAX_SLIPPAGE_PCT}% · 수동 처리 필요 (수량 ${qty.toFixed(6)})`);

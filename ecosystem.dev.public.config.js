@@ -4,5 +4,5 @@
 // 작업이 끝나면 `pm2 delete teum && npm run build && pm2 start ecosystem.public.config.js`로 되돌린다.
 // 메모리 상한을 700M으로 낮춰 박스 전체가 스와핑에 빠지기 전에 재시작되게 한다.
 const base = require("./ecosystem.dev.config.js");
-const app = { ...base.apps[0], args: "dev --turbo -p 3100 -H 0.0.0.0", max_memory_restart: "700M" };
+const app = { ...base.apps[0], env:{...base.apps[0].env,TEUM_PUBLIC:"true"}, args: "dev --turbo -p 3100 -H 0.0.0.0", max_memory_restart: "700M" };
 module.exports = { apps: [app] };

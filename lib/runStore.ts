@@ -151,9 +151,9 @@ export async function unwindRun(id: string, fraction: number) {
 
 export async function setKillSwitch(v: boolean) {
   // 낙관적 반영 — 비상 정지는 화면이 즉시 바뀌어야 한다
-  M.store = { ...M.store, killed: v };
-  M.listeners.forEach((l) => l());
-  await action({ action: "kill", killed: v });
+  if(v){M.store={...M.store,killed:true};M.listeners.forEach(l=>l());}
+  const r=await action({action:"kill",killed:v});
+  if(r.error){await refresh(); if(typeof window!=="undefined")window.alert(r.error);}
 }
 
 // ── 구독 ──────────────────────────────────────────────────────────────────────

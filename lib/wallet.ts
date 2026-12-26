@@ -9,8 +9,11 @@
 // solana (@solana/web3.js). Native sends are wired; token (ERC20/TRC20/SPL)
 // sends still need a per-coin contract/mint map (TODO).
 
-import { Contract, JsonRpcProvider, Wallet, parseEther, parseUnits } from "ethers";
+import { Contract, Interface, JsonRpcProvider, Wallet, parseEther, parseUnits } from "ethers";
 import { CHAINS, type ChainFamily } from "./chains";
+import { trustedRouter } from "./dexPolicy";
+import { isKilled } from "./killswitch";
+import { executionLedger } from "./executionLedger";
 import { CONFIG } from "./config";
 
 const ERC20_ABI = [
@@ -47,7 +50,7 @@ export function walletAddress(): string | null {
   }
 }
 
-export type SendResult = { ok: boolean; dryRun: boolean; hash: string | null; message: string };
+export type SendResult = { ok: boolean; dryRun: boolean; hash: string | null; message: string; ambiguous?:boolean };
 export type SendReq = {
   chain: string; // chain key from CHAINS
   to: string; // destination deposit address
@@ -64,6 +67,7 @@ export async function sendToken(req: SendReq): Promise<SendResult> {
   const key = familyKey(chain.family);
   const live = !CONFIG.DRY_RUN && !!key;
 
+  if (!CONFIG.DRY_RUN && !key) return {ok:false,dryRun:false,hash:null,message:"지갑 키 없음 — 전송 차단"};
   if (!live) {
     return {
       ok: true, dryRun: true,
@@ -72,15 +76,24 @@ export async function sendToken(req: SendReq): Promise<SendResult> {
     };
   }
 
+  let journal:string|null=null;
   try {
-    switch (chain.family) {
-      case "evm": return await sendEvm(req, key!);
-      case "xrp": return await sendXrp(req, key!);
-      case "tron": return await sendTron(req, key!);
-      case "solana": return await sendSolana(req, key!);
+    const ledger=executionLedger();
+    if(isKilled()||ledger.unresolved(false).length)return {ok:false,dryRun:false,hash:null,message:"킬/미확인 거래 — 전송 차단"};
+    journal=ledger.beginAction(`wallet:transfer:${req.chain}`,false);
+    let result:SendResult;
+    switch(chain.family){
+      case "evm":result=await sendEvm(req,key!);break;
+      case "xrp":result=await sendXrp(req,key!);break;
+      case "tron":result=await sendTron(req,key!);break;
+      case "solana":result=await sendSolana(req,key!);break;
     }
-  } catch (e) {
-    return { ok: false, dryRun: false, hash: null, message: e instanceof Error ? e.message : "전송 실패" };
+    const unknown=!result.ok||!result.hash;
+    ledger.completeAction(journal,unknown?"unknown":"confirmed",result.hash,result.message);
+    return {...result,ambiguous:unknown,ok:result.ok&&!unknown};
+  }catch(e){
+    if(journal)try{executionLedger().completeAction(journal,"unknown",null,String(e));}catch{}
+    return {ok:false,dryRun:false,hash:null,message:e instanceof Error?e.message:"전송 실패",ambiguous:!!journal};
   }
 }
 
@@ -200,30 +213,46 @@ async function sendSolana(req: SendReq, key: string): Promise<SendResult> {
 // comes from OKX so we never sign a tx to an arbitrary address. Live only when
 // the EVM key is set and DRY_RUN is off.
 export type RawTx = { chain: string; to: string; data: string; value?: string; gas?: string };
-export type RawTxResult = { ok: boolean; dryRun: boolean; hash: string | null; message: string };
+export type RawTxResult = { ok: boolean; dryRun: boolean; hash: string | null; message: string; ambiguous?:boolean };
 
 /** OKX v6 솔라나 스왑 tx(base58 직렬화) 서명 + 전송. DRY는 시뮬. */
 export async function sendSolRawTx(base58Data: string): Promise<RawTxResult> {
   if (CONFIG.DRY_RUN) return { ok: true, dryRun: true, message: "SOL 스왑 (모의)", hash: "sim:sol:swap" };
   const keyStr = process.env.WALLET_SOL_KEY;
   if (!keyStr) return { ok: false, dryRun: false, message: "WALLET_SOL_KEY 없음", hash: null };
+  let hash:string|null=null,journal:string|null=null;
   try {
-    const web3 = await import("@solana/web3.js");
-    const bs58 = (await import("bs58")).default;
-    const secret = bs58.decode(keyStr.trim());
-    const kp = web3.Keypair.fromSecretKey(secret);
-    const conn = new web3.Connection(CHAINS.solana.rpc, "confirmed");
-    const raw = bs58.decode(base58Data);
-    const tx = web3.VersionedTransaction.deserialize(raw);
+    const web3=await import("@solana/web3.js");
+    const bs58=(await import("bs58")).default;
+    const kp=web3.Keypair.fromSecretKey(bs58.decode(keyStr.trim()));
+    const conn=new web3.Connection(CHAINS.solana.rpc,"confirmed");
+    const tx=web3.VersionedTransaction.deserialize(bs58.decode(base58Data));
+    const allowed=new Set((process.env.SOL_ALLOWED_PROGRAMS??"").split(",").map(s=>s.trim()).filter(Boolean));
+    if(!allowed.size||tx.message.header.numRequiredSignatures!==1||!tx.message.staticAccountKeys[0].equals(kp.publicKey))return {ok:false,dryRun:false,hash:null,message:"솔라나 서명 정책 미설정/불일치"};
+    const lookupTables=await Promise.all(tx.message.addressTableLookups.map(l=>conn.getAddressLookupTable(l.accountKey)));
+    if(lookupTables.some(x=>!x.value))return {ok:false,dryRun:false,hash:null,message:"주소 테이블 확인 실패"};
+    const keys=tx.message.getAccountKeys({addressLookupTableAccounts:lookupTables.map(x=>x.value!)});
+    if(tx.message.compiledInstructions.some(ix=>!allowed.has(keys.get(ix.programIdIndex)?.toBase58()??"")))return {ok:false,dryRun:false,hash:null,message:"미승인 솔라나 프로그램"};
+    if(isKilled()||executionLedger().unresolved(false).length)return {ok:false,dryRun:false,hash:null,message:"킬 스위치/미확인 거래"};
     tx.sign([kp]);
-    const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: false, maxRetries: 3 });
-    return { ok: true, dryRun: false, message: "SOL 스왑 전송됨", hash: sig };
-  } catch (e) {
-    return { ok: false, dryRun: false, message: e instanceof Error ? e.message : "SOL 전송 실패", hash: null };
+    hash=bs58.encode(tx.signatures[0]);
+    journal=executionLedger().beginAction("solana:swap",false);
+    await conn.sendRawTransaction(tx.serialize(),{skipPreflight:false,maxRetries:3});
+    const deadline=Date.now()+Math.min(WAIT_TIMEOUT_MS,120_000);
+    while(Date.now()<deadline){
+      const r=(await conn.getSignatureStatuses([hash],{searchTransactionHistory:true})).value[0];
+      if(r?.err){executionLedger().completeAction(journal,"rejected",hash,JSON.stringify(r.err));return {ok:false,dryRun:false,hash,message:"솔라나 트랜잭션 실패"};}
+      if(r?.confirmationStatus==="confirmed"||r?.confirmationStatus==="finalized"){executionLedger().completeAction(journal,"confirmed",hash);return {ok:true,dryRun:false,hash,message:"솔라나 컨펌 완료"};}
+      await new Promise(r=>setTimeout(r,1500));
+    }
+    throw new Error("솔라나 컨펌 대기 초과");
+  }catch(e){
+    if(journal)try{executionLedger().completeAction(journal,"unknown",hash,String(e));}catch{}
+    return {ok:false,dryRun:false,hash,message:e instanceof Error?e.message:"SOL 전송 실패",ambiguous:!!journal};
   }
 }
 
-export async function sendRawEvmTx(tx: RawTx, allowList: string[], maxValueWei = 0n): Promise<RawTxResult> {
+export async function sendRawEvmTx(tx: RawTx, allowList: string[], maxValueWei = 0n, purpose:"router"|"approve"="router"): Promise<RawTxResult> {
   const chain = CHAINS[tx.chain];
   if (!chain || chain.family !== "evm") return { ok: false, dryRun: false, hash: null, message: `EVM 체인 아님: ${tx.chain}` };
   const key = process.env.WALLET_PRIVATE_KEY;
@@ -232,11 +261,18 @@ export async function sendRawEvmTx(tx: RawTx, allowList: string[], maxValueWei =
   }
   // Whitelist + value guard — never sign to an address OKX didn't route us to.
   const to = tx.to.toLowerCase();
-  if (!allowList.map((a) => a.toLowerCase()).includes(to)) {
+  let trusted=trustedRouter(tx.chain,to);
+  if(purpose==="approve") {
+    try {
+      const [spender, amount]=new Interface(["function approve(address spender,uint256 amount)"]).decodeFunctionData("approve",tx.data);
+      trusted=trustedRouter(tx.chain,String(spender)) && BigInt(amount)>0n && BigInt(amount)<2n**256n-1n;
+    }catch{trusted=false;}
+  }
+  if (!trusted || !allowList.map((a) => a.toLowerCase()).includes(to)) {
     return { ok: false, dryRun: false, hash: null, message: `목적지 ${tx.to} 화이트리스트 아님 — 서명 차단` };
   }
   const value = BigInt(tx.value ?? "0");
-  if (maxValueWei > 0n && value > maxValueWei) {
+  if (value < 0n || value > maxValueWei) {
     return { ok: false, dryRun: false, hash: null, message: `value ${value} > 상한 ${maxValueWei} — 차단` };
   }
   // Broadcast and confirm are separate failures and must not look alike. If
@@ -245,21 +281,61 @@ export async function sendRawEvmTx(tx: RawTx, allowList: string[], maxValueWei =
   // indistinguishable from one that never left, so a retry would swap/send a
   // second time. Keep the hash and flag it as broadcast.
   let broadcastHash: string | null = null;
+  let journal:string|null=null;
   try {
+    if(isKilled()||executionLedger().unresolved(false).length) return {ok:false,dryRun:false,hash:null,message:"킬 스위치/미확인 거래"};
+    journal=executionLedger().beginAction(`evm:${tx.chain}:${purpose}`,false);
     const provider = new JsonRpcProvider(chain.rpc);
     const wallet = new Wallet(key, provider);
     const sent = await wallet.sendTransaction({ to: tx.to, data: tx.data, value, ...(tx.gas ? { gasLimit: BigInt(tx.gas) } : {}) });
     broadcastHash = sent.hash;
     await sent.wait(1, WAIT_TIMEOUT_MS);
+    executionLedger().completeAction(journal,"confirmed",sent.hash);
     return { ok: true, dryRun: false, hash: sent.hash, message: "온체인 전송 완료" };
   } catch (e) {
     const msg = e instanceof Error ? e.message : "raw tx 실패";
+    if(journal) { try { executionLedger().completeAction(journal,"unknown",broadcastHash,msg); } catch {} }
     if (broadcastHash) {
       return {
         ok: false, dryRun: false, hash: broadcastHash,
         message: `전송은 브로드캐스트됨(컨펌 확인 실패) — 재전송 금지, 익스플로러에서 확인: ${msg}`,
       };
     }
-    return { ok: false, dryRun: false, hash: null, message: msg };
+    return { ok: false, dryRun: false, hash: null, message: msg, ambiguous:!!journal };
   }
+}
+
+
+// Receipt-derived token transfer total, not aggregator quote. Missing receipt
+// is deliberately unknown. ERC20 logs are matched to the exact token and wallet.
+export async function confirmedTokenDelta(chain:string,hash:string,token:string,owner:string,decimals:number):Promise<number|null> {
+  try {
+    const provider=new JsonRpcProvider(CHAINS[chain].rpc);
+    const receipt=await provider.getTransactionReceipt(hash);
+    if(!receipt||receipt.status!==1)return null;
+    const iface=new Interface(["event Transfer(address indexed from,address indexed to,uint256 value)"]);
+    let total=0n;
+    for(const log of receipt.logs){
+      if(log.address.toLowerCase()!==token.toLowerCase())continue;
+      try{
+        const event=iface.parseLog(log);
+        if(!event)continue;
+        if(String(event.args.to).toLowerCase()===owner.toLowerCase())total+=BigInt(event.args.value);
+        if(String(event.args.from).toLowerCase()===owner.toLowerCase())total-=BigInt(event.args.value);
+      }catch{}
+    }
+    return Number(total)/10**decimals;
+  }catch{return null;}
+}
+
+
+export async function confirmedSolTokenDelta(hash:string,mint:string,owner:string):Promise<number|null>{
+  try{
+    const {Connection}=await import("@solana/web3.js");
+    const conn=new Connection(CHAINS.solana.rpc,"confirmed");
+    const tx=await conn.getTransaction(hash,{commitment:"confirmed",maxSupportedTransactionVersion:0});
+    if(!tx?.meta||tx.meta.err)return null;
+    const sum=(rows:typeof tx.meta.preTokenBalances)=>(rows??[]).filter(b=>b.mint===mint&&b.owner===owner).reduce((a,b)=>a+Number(b.uiTokenAmount.amount)/10**b.uiTokenAmount.decimals,0);
+    return sum(tx.meta.postTokenBalances)-sum(tx.meta.preTokenBalances);
+  }catch{return null;}
 }

@@ -77,3 +77,17 @@ describe("sweep", () => {
     expect(b.minHeldSec).toBeGreaterThan(0);
   });
 });
+
+describe("v2 conservative portfolio backtest",()=>{
+  it("rejects legacy peak-only data in strict mode",()=>{expect(simulateOne(ep([[0,2],[60_000,2],[6*MIN,1]]),{...p,strictData:true})).toBeNull();});
+  it("considers simultaneous capital and symbol constraints",()=>{
+    const eps=[ep([[0,2],[60_000,2],[6*MIN,1]]),ep([[0,2],[60_000,2],[6*MIN,1]],{base:"B"})];
+    const r=runBacktest(eps,{...p,capitalUsd:1000});
+    expect(r.trades).toBe(1);expect(r.capitalSkipped).toBe(1);
+  });
+  it("strict mode uses entry size rather than future peak",()=>{
+    const samples={60000:{capUsd:200,etaMin:5,executable:true,hedged:true}};
+    const t=simulateOne(ep([[0,2],[30_000,2],[60_000,2],[6*MIN,1]],{capUsd:5000,samples}),{...p,strictData:true});
+    expect(t?.sizeUsd).toBe(200);
+  });
+});

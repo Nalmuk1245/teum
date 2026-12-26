@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { CONFIG } from "@/lib/config";
 import { riskState, setLimits } from "@/lib/risk";
 
 export const dynamic = "force-dynamic";
@@ -13,6 +14,7 @@ export async function GET() {
 // (토큰은 라이브에서만 걸리므로 DRY에서 CSRF가 그대로 통했다).
 // 토큰은 자금이 실제로 나가는 액션(/api/runs·listing-buy·sell-trigger·unwind…)에 남아 있다.
 export async function POST(req: Request) {
+  if (!CONFIG.DRY_RUN&&(!process.env.EXEC_TOKEN||req.headers.get("x-exec-token")!==process.env.EXEC_TOKEN))return NextResponse.json({message:"한도 변경 인증 필요"},{status:403});
   const body = (await req.json().catch(() => ({}))) as {
     maxPerTradeUsd?: number; maxInFlightUsd?: number; maxDailyLossUsd?: number;
   };

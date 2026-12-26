@@ -14,7 +14,7 @@ import { GapAutoCard } from "./GapAutoCard";
 import { longestWindowSec, longestProfitableRunSec, mergeWindows, outlastsEta } from "@/lib/episodeStats";
 import { KIND_META, KINDS, GAP_KINDS, ALERT_NET_PCT, beep, Tile, COLS, COLS_MON, Empty, Metric, Line, Warn, LegRow, VENUE_LABEL, vlabel, WL_KEY, statusChip, FundingCountdown, PersistChip, ScanAge, LiveDots, Pill, xBtn, oppKindLabel, kindLabel, kindColor } from "./cockpit-ui";
 
-export type RiskState = { day: string; realizedPnlUsd: number; maxPerTradeUsd: number; maxInFlightUsd: number; maxDailyLossUsd: number; unrealizedPnlUsd?: number | null; unrealizedLossUsd?: number | null; openNotionalUsd?: number | null; unpricedPositions?: number };
+export type RiskState = { totalExposureUsd?:number|null; persistenceHealthy?:boolean;day: string; realizedPnlUsd: number; maxPerTradeUsd: number; maxInFlightUsd: number; maxDailyLossUsd: number; unrealizedPnlUsd?: number | null; unrealizedLossUsd?: number | null; openNotionalUsd?: number | null; unpricedPositions?: number };
 
 export function ControlPanel({ runs, killed, onOpen, wide }: { runs: RunView[]; killed: boolean; onOpen: (r: RunView) => void; wide?: boolean }) {
   const inFlight = inFlightUsd();
@@ -29,6 +29,7 @@ export function ControlPanel({ runs, killed, onOpen, wide }: { runs: RunView[]; 
     <div style={col}>
       <SectionLabel>안전장치</SectionLabel>
       <KillCard killed={killed} />
+      <ExecutionLedgerCard killed={killed} />
       <GapAutoCard killed={killed} />
       <ReopenCard killed={killed} />
     </div>
@@ -149,7 +150,8 @@ export function RiskCard({ inFlight }: { inFlight: number }) {
 
   const loss = rs ? Math.max(0, -rs.realizedPnlUsd) : 0;
   const lossPct = rs && rs.maxDailyLossUsd > 0 ? Math.min(100, (loss / rs.maxDailyLossUsd) * 100) : 0;
-  const flightPct = rs && rs.maxInFlightUsd > 0 ? Math.min(100, (inFlight / rs.maxInFlightUsd) * 100) : 0;
+  const actualExposure=rs?.totalExposureUsd??inFlight;
+  const flightPct = rs && rs.maxInFlightUsd > 0 ? Math.min(100, (actualExposure / rs.maxInFlightUsd) * 100) : 0;
   const field = (label: string, key: "perTrade" | "inFlight" | "dailyLoss") => (
     <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
       <span style={{ fontSize: 10.5, color: "var(--text-mute)" }}>{label}</span>
@@ -190,8 +192,8 @@ export function RiskCard({ inFlight }: { inFlight: number }) {
         <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
           <div>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--text-dim)" }}>
-              <span>총 노출 (진행 중)</span>
-              <span className="tnum">{usd(inFlight)} / {usd(rs.maxInFlightUsd)}</span>
+              <span>총 노출 (예약 + 보유)</span>
+              <span className="tnum">{usd(actualExposure)} / {usd(rs.maxInFlightUsd)}</span>
             </div>
             <div style={{ height: 5, borderRadius: 6, background: "var(--bg)", overflow: "hidden", marginTop: 4 }}>
               <div style={{ width: `${flightPct}%`, height: "100%", background: flightPct > 90 ? "var(--neg)" : "var(--brand)" }} />
@@ -1348,3 +1350,31 @@ export function RunsDashboard({ runs, onOpen, hero }: {
 
 // ── Execution flow timeline ───────────────────────────────────────────────────
 export default ControlPanel;
+
+
+function ExecutionLedgerCard({killed}:{killed:boolean}){
+  type Row={id:string;kind?:string;base?:string;usd?:number;status:string;action?:string;reference?:string;reviewRequired?:boolean};
+  const [data,setData]=useState<{totalUsd:number;reservations:Row[];unresolved:Row[]}|null>(null);
+  const [note,setNote]=useState("");
+  const [error,setError]=useState("");
+  const [selected,setSelected]=useState("");
+  const load=useCallback(async()=>{try{const r=await fetch("/api/execution-ledger",{cache:"no-store"});if(r.ok)setData(await r.json());}catch{}},[]);
+  useEffect(()=>{void load();const t=setInterval(load,3000);return()=>clearInterval(t);},[load]);
+  const rows=[...(data?.reservations??[]).filter(r=>r.reviewRequired||r.status==="unknown"),...(data?.unresolved??[])];
+  async function reconcile(){
+    if(!killed||!selected||note.trim().length<10)return;
+    if(!confirm("거래소 주문·지갑·포지션을 확인했고 해당 예약의 자산 노출이 해소되었습니까?"))return;
+    try{
+      const r=await fetch("/api/execution-ledger",{method:"POST",headers:authHeaders(),body:JSON.stringify({id:selected,evidence:note,confirmed:true,flat:true})});
+      const j=await r.json();if(!r.ok)throw new Error(j.error??"대조 실패");
+      setSelected("");setNote("");setError("");await load();
+    }catch(e){setError(String(e));}
+  }
+  return <div style={{background:"var(--card)",border:"1px solid var(--border)",borderRadius:"var(--radius)",padding:14}}>
+    <div style={{fontSize:13,fontWeight:700}}>거래 복구 원장 · Teum 2.0</div>
+    <div style={{fontSize:12,color:"var(--text-dim)",marginTop:6}}>통합 노출 {data?usd(data.totalUsd):"조회 중"} · 예약 {data?.reservations.length??0}건 · 대조 필요 {rows.length}건</div>
+    {rows.map(r=><button key={r.id} type="button" onClick={()=>{setSelected(r.id);setNote("");}} style={{display:"block",marginTop:8,width:"100%",textAlign:"left",padding:8,border:"1px solid var(--border)",background:selected===r.id?"var(--neg-soft)":"var(--bg)",color:"var(--text)",borderRadius:6}}>{r.base??r.action??r.kind} · {r.status} · {r.reference??r.id}</button>)}
+    {selected&&<div style={{marginTop:8}}><textarea placeholder="거래소/지갑에서 확인한 주문 ID, 잔고 및 정리 내역" value={note} onChange={e=>setNote(e.target.value)} style={{width:"100%",padding:8,background:"var(--bg)",color:"var(--text)",border:"1px solid var(--border)",borderRadius:6}}/><button type="button" disabled={!killed||note.trim().length<10} onClick={()=>void reconcile()}>대조 완료 기록</button>{!killed&&<div style={{fontSize:11,color:"var(--neg)"}}>대조하기 전에 전체 중단을 활성화하세요.</div>}</div>}
+    {error&&<div style={{color:"var(--neg)",fontSize:11}}>{error}</div>}
+  </div>;
+}

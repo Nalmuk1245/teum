@@ -34,7 +34,8 @@ const MIN_DURATION_SEC = Number(process.env.EPISODE_MIN_DURATION_SEC ?? 300);
 const MAX_POINTS = 120;
 
 /** [ts, netPct, grossPct, priceUsd] */
-export type EpisodePoint = [number, number, number, number];
+export type EpisodePoint = [number, number, number, number, {capUsd:number|null; etaMin:number|null; executable:boolean; hedged:boolean}?];
+const executionSample=(o:Opportunity)=>({capUsd:o.depth?.maxSizeUsd??o.notionalCapUsd??null,etaMin:o.transfer?.etaMin??null,executable:o.executable,hedged:!!o.hasPerp});
 
 export type Episode = {
   id: string;            // opp id (kimchi:XRP 등)
@@ -249,7 +250,7 @@ export function recordEpisodes(opps: Opportunity[]): void {
           parked.a.belowCount = 0;
           // 아래 갱신 블록으로 흘러가게 한다 (이 틱의 점이 곡선에 실린다).
           const resumed = parked.a;
-          resumed.ep.curve.push([now, r3(o.netPct), r3(o.grossPct), price]);
+          resumed.ep.curve.push([now, r3(o.netPct), r3(o.grossPct), price, executionSample(o)]);
           if (resumed.ep.curve.length > MAX_POINTS) resumed.ep.curve = thin(resumed.ep.curve);
           resumed.sumNet += o.netPct;
           resumed.samples++;
@@ -270,14 +271,14 @@ export function recordEpisodes(opps: Opportunity[]): void {
             startTs: now, endTs: now, durationSec: 0,
             peakNetPct: o.netPct, peakTs: now, avgNetPct: o.netPct,
             endReason: "decayed",
-            curve: [[now, r3(o.netPct), r3(o.grossPct), price]],
+            curve: [[now, r3(o.netPct), r3(o.grossPct), price, executionSample(o)]],
             atPeak: snapshotPeak(o),
           },
         });
         continue;
       }
       // 갱신
-      active.ep.curve.push([now, r3(o.netPct), r3(o.grossPct), price]);
+      active.ep.curve.push([now, r3(o.netPct), r3(o.grossPct), price, executionSample(o)]);
       if (active.ep.curve.length > MAX_POINTS) active.ep.curve = thin(active.ep.curve);
       active.sumNet += o.netPct;
       active.samples++;

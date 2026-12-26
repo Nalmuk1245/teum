@@ -11,8 +11,9 @@
 
 import type { Venue } from "./types";
 import { notifyNow } from "./telegram";
-import { loadSection, saveSection } from "./persist";
+import { loadSection, saveSection, flushSection } from "./persist";
 import { primeUpbitMarkets } from "./exchanges";
+import { hasListingExposure } from "./listingPositions";
 import { priceConsensus } from "./priceConsensus";
 
 const ANN_POLL_MS = 2500; // announcements are a sub-second race — poll tight
@@ -203,7 +204,7 @@ export function setListingAuto(cfg: Partial<ListingAutoCfg>): ListingAutoCfg {
     sizeUsd: typeof cfg.sizeUsd === "number" && cfg.sizeUsd > 0 ? cfg.sizeUsd : cur.sizeUsd,
     route: cfg.route === "kr" || cfg.route === "global" ? cfg.route : cur.route,
   };
-  saveSection("listingAuto", next);
+  if (!flushSection("listingAuto", next)) throw new Error("자동매수 설정 저장 실패");
   return next;
 }
 
@@ -241,7 +242,7 @@ async function autoBuy(base: string, gVenue: string, gPrice: number) {
     return;
   }
   const { isKilled } = await import("./killswitch");
-  const { checkEntry } = await import("./risk");
+  const { checkEntry, reserveEntry, finishEntry } = await import("./risk");
   if (isKilled()) return;
   const risk = checkEntry(cfg.sizeUsd, { listing: true });
   if (risk) { void notifyNow(`⏸ 자동매수 차단 — <b>${base}</b>: ${risk}`); return; }
@@ -270,18 +271,20 @@ async function autoBuy(base: string, gVenue: string, gPrice: number) {
     if (kr.ok) return;
     void notifyNow(`↪️ <b>${base}</b> 국내 매도 경로 불가 — ${kr.reason}\n해외 매수로 대신합니다 (자동 청산 규칙 적용)`);
   }
-  const { binanceSpot, bybitOrder, okxOrder } = await import("./orders");
-  const r =
-    gVenue === "binance" ? await binanceSpot(base, "BUY", { quoteUsd: cfg.sizeUsd })
-    : gVenue === "bybit" ? await bybitOrder(base, "BUY", { quoteUsd: cfg.sizeUsd })
-    : await okxOrder(base, "BUY", { quoteUsd: cfg.sizeUsd });
-  if (r.ok) {
-    recordListingBuy(base, {
-      where: gVenue, usd: cfg.sizeUsd, qty: r.filledQty ?? null,
-      price: r.filledQty ? cfg.sizeUsd / r.filledQty : gPrice, ts: Date.now(), dry: !!r.dryRun,
-    });
-  }
-  void notifyNow(`${r.ok ? "🤖✅" : "🤖✗"} 자동매수 — <b>${base}</b> $${cfg.sizeUsd} @ ${gVenue} ${r.dryRun ? "(모의)" : ""}\n${r.message ?? ""}`);
+  if (isKilled()) return;
+  const reserved=reserveEntry(base,cfg.sizeUsd,"listing");
+  if ("error" in reserved) { void notifyNow(`자동매수 차단 — ${base}: ${reserved.error}`); return; }
+  let unknown=true;
+  try {
+    const {binanceSpot,bybitOrder,okxOrder}=await import("./orders");
+    const r=gVenue==="binance"?await binanceSpot(base,"BUY",{quoteUsd:cfg.sizeUsd}):gVenue==="bybit"?await bybitOrder(base,"BUY",{quoteUsd:cfg.sizeUsd}):await okxOrder(base,"BUY",{quoteUsd:cfg.sizeUsd});
+    if (r.ok && (r.dryRun || (r.filledQty??0)>0)) {
+      recordListingBuy(base,{where:gVenue,usd:r.quoteFilled??cfg.sizeUsd,qty:r.filledQty??(r.dryRun?cfg.sizeUsd/gPrice:null),price:r.filledQty?(r.quoteFilled??cfg.sizeUsd)/r.filledQty:gPrice,ts:Date.now(),dry:r.dryRun,tx:r.id??undefined});
+      unknown=false;
+    } else if (!r.ok && !r.ambiguous) unknown=false;
+    void notifyNow(`${r.ok&&!unknown?"🤖✅":"🤖⚠"} 자동매수 — <b>${base}</b> ${r.message}${unknown?" · 결과 대조 필요":""}`);
+  } finally { finishEntry(reserved.id,unknown,unknown?"상장 매수 결과 대조 필요":""); }
+
 }
 
 // ── 개장 예정 시각 파싱 (공지/TG 텍스트, KST) ─────────────────────────────────
@@ -609,7 +612,7 @@ async function pollMarkets() {
   const cutoff = Date.now() - FRESH_MS;
   let expired = false;
   for (const [b, p] of L.plays) {
-    if (p.announcedAt < cutoff) {
+    if (p.announcedAt < cutoff && !hasListingExposure(p)) {
       archivePlay(p); // 만료 → 성과 히스토리로 (드릴 제외)
       L.plays.delete(b);
       forgetKrDeposit(b); // 시계열도 함께 정리 (영구 누적 방지)
@@ -922,7 +925,7 @@ export function recordListingBuy(base: string, buy: ListingBuy): void {
     L.plays.set(base, p);
   }
   (p.buys ??= []).push(buy);
-  saveSection("listingPlays", [...L.plays.entries()]);
+  if (!flushSection("listingPlays", [...L.plays.entries()])) throw new Error("매수 체결 기록 저장 실패 — 수동 대조 필요");
 }
 
 export function patchPlay(base: string, p: Partial<ListingPlay>): void {
@@ -940,7 +943,7 @@ export function recordListingSell(base: string, sell: ListingBuy): void {
   const p = L.plays.get(base);
   if (!p) return;
   (p.sells ??= []).push(sell);
-  saveSection("listingPlays", [...L.plays.entries()]);
+  if (!flushSection("listingPlays", [...L.plays.entries()])) throw new Error("매도 체결 기록 저장 실패 — 수동 대조 필요");
 }
 
 // 공지 감지 지연 실측 (발행 → 우리가 본 시각, ms) — 최근 50건 롤링.

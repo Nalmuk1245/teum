@@ -7,6 +7,9 @@
 // phase — our wallet just signs (with router whitelist + minOut checks).
 
 import crypto from "crypto";
+import { Interface } from "ethers";
+import { CONFIG } from "./config";
+import { trustedRouter, boundedMinReceive } from "./dexPolicy";
 import { CHAINS } from "./chains";
 
 const HOST = "https://www.okx.com";
@@ -243,8 +246,8 @@ export async function quoteDex(
 ): Promise<DexQuote | null> {
   const chainId = OKX_CHAIN_ID[chainKey];
   if (!chainId) return null;
-  const amountRaw = BigInt(Math.round(amountHuman * 10 ** Math.min(from.decimals, 12)))
-    * BigInt(10) ** BigInt(Math.max(0, from.decimals - 12));
+  if(!Number.isFinite(amountHuman)||amountHuman<=0) return null;
+  const amountRaw = rawAmount(amountHuman,from.decimals);
   try {
     const data = await okxGet("/api/v6/dex/aggregator/quote", {
       chainIndex: chainId,
@@ -284,8 +287,8 @@ export async function quoteDexPreview(
 ): Promise<DexPreview | null> {
   const chainId = OKX_CHAIN_ID[chainKey];
   if (!chainId) return null;
-  const amountRaw = BigInt(Math.round(amountHuman * 10 ** Math.min(from.decimals, 12)))
-    * BigInt(10) ** BigInt(Math.max(0, from.decimals - 12));
+  if(!Number.isFinite(amountHuman)||amountHuman<=0) return null;
+  const amountRaw = rawAmount(amountHuman,from.decimals);
   try {
     const data = await okxGet("/api/v6/dex/aggregator/quote", {
       chainIndex: chainId,
@@ -405,8 +408,8 @@ export async function swapDex(
 ): Promise<SwapTx | null> {
   const chainId = OKX_CHAIN_ID[chainKey];
   if (!chainId) return null;
-  const amountRaw = BigInt(Math.round(amountHuman * 10 ** Math.min(from.decimals, 12)))
-    * BigInt(10) ** BigInt(Math.max(0, from.decimals - 12));
+  if(!Number.isFinite(amountHuman)||amountHuman<=0) return null;
+  const amountRaw = rawAmount(amountHuman,from.decimals);
   try {
     const data = await okxGet("/api/v6/dex/aggregator/swap", {
       chainIndex: chainId,
@@ -418,6 +421,7 @@ export async function swapDex(
     });
     const d = data[0] as { tx?: { to: string; data: string; value: string; gas: string; minReceiveAmount: string }; routerResult?: { toTokenAmount: string } } | undefined;
     if (!d?.tx?.to || !d.tx.data) return null;
+    if (!CONFIG.DRY_RUN && (!boundedMinReceive(d.tx.minReceiveAmount,d.routerResult?.toTokenAmount??"0",slippage) || (chainKey!=="solana" && !trustedRouter(chainKey,d.tx.to)))) return null;
     return {
       to: d.tx.to, data: d.tx.data, value: d.tx.value ?? "0", gas: d.tx.gas ?? "0",
       minReceive: d.tx.minReceiveAmount ?? "0", toAmount: d.routerResult?.toTokenAmount ?? "0",
@@ -428,6 +432,10 @@ export async function swapDex(
 }
 
 /** Build an ERC20 approve tx for the aggregator's spender (one-time per token). */
+export function rawAmount(amount:number,decimals:number):bigint {
+  if(!Number.isFinite(amount)||amount<=0||!Number.isInteger(decimals)||decimals<0||decimals>36)throw new Error("잘못된 토큰 수량");
+  return BigInt(Math.floor(amount*10**Math.min(decimals,12)))*10n**BigInt(Math.max(0,decimals-12));
+}
 export async function approveDex(chainKey: string, tokenAddress: string, amountRaw: string): Promise<{ to: string; data: string } | null> {
   const chainId = OKX_CHAIN_ID[chainKey];
   if (!chainId) return null;
@@ -437,7 +445,13 @@ export async function approveDex(chainKey: string, tokenAddress: string, amountR
     });
     const d = data[0] as { dexContractAddress?: string; data?: string } | undefined;
     if (!d?.dexContractAddress || !d.data) return null;
-    return { to: d.dexContractAddress, data: d.data };
+    const requested=BigInt(amountRaw);
+    if(requested<=0n||requested===(2n**256n-1n)) return null;
+    const iface=new Interface(["function approve(address spender,uint256 amount)"]);
+    const [spender,amount]=iface.decodeFunctionData("approve",d.data);
+    if(String(spender).toLowerCase()!==d.dexContractAddress.toLowerCase()||BigInt(amount)!==requested||!trustedRouter(chainKey,String(spender)))return null;
+    // ERC20 approve is sent to the TOKEN contract, not the spender.
+    return { to: tokenAddress, data: iface.encodeFunctionData("approve",[spender,amount]) };
   } catch {
     return null;
   }

@@ -86,7 +86,7 @@ export async function POST(req: Request) {
     return NextResponse.json({
       ok: res.ok, dryRun: res.dryRun,
       // 브로드캐스트됐는데 실패면 ambiguous — 클라이언트가 재전송 버튼을 잠가야 한다.
-      ambiguous: !res.ok && !!res.hash,
+      ambiguous: !!res.ambiguous || (!res.ok && !!res.hash),
       message: `지갑 → ${venue} ${sendQty} ${base} · ${res.message}${fetched?.address ? "" : " · 입금주소 미확인(모의)"}`,
       tx: res.hash ? { hash: res.hash, url: res.dryRun ? null : (CHAINS[chain]?.explorer ? CHAINS[chain].explorer + res.hash : null) } : null,
     });

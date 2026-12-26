@@ -15,8 +15,8 @@
 // with that empty object — silently wiping riskPnl (the daily-loss backstop),
 // listing plays and run state. Now a bad file is moved aside, not overwritten.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync } from "fs";
-import { writeFile, rename } from "fs/promises";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, openSync, closeSync, fsyncSync, unlinkSync } from "fs";
+import { writeFile } from "fs/promises";
 import path from "path";
 
 const DIR = path.join(process.cwd(), "data");
@@ -40,6 +40,21 @@ g.__arbPersist ??= {
   legacy: null, legacyRead: false, timer: null, writing: false,
 };
 const P = g.__arbPersist;
+const shared = globalThis as unknown as { __teumPersistHealth?: {revisions:Map<string,number>; failures:Set<string>} };
+shared.__teumPersistHealth ??= {revisions:new Map(),failures:new Set()};
+const revisions = shared.__teumPersistHealth.revisions;
+const critical = new Set(["runs","listingPlays","riskPnl","riskLimits","kill"]);
+const failures = shared.__teumPersistHealth.failures;
+export function persistenceHealthy() { return failures.size === 0; }
+const bump = (key:string) => revisions.set(key,(revisions.get(key) ?? 0)+1);
+function durableWrite(file:string,text:string) {
+  const tmp = `${file}.${process.pid}.sync.tmp`;
+  const fd = openSync(tmp,"w",0o600);
+  try { writeFileSync(fd,text,"utf8"); fsyncSync(fd); } finally { closeSync(fd); }
+  renameSync(tmp,file);
+  const dir = openSync(SDIR,"r");
+  try { fsyncSync(dir); } finally { closeSync(dir); }
+}
 
 const fileFor = (key: string) => path.join(SDIR, `${encodeURIComponent(key)}.json`);
 
@@ -77,6 +92,7 @@ export function loadSection<T>(key: string): T | null {
     }
   } catch {
     quarantine(file);
+    if (critical.has(key)) failures.add(key);
     return null; // rebuild this section from scratch; other sections are untouched
   }
   // Not migrated yet — fall back to the single-blob layout.
@@ -106,8 +122,9 @@ async function writeDirty(): Promise<void> {
     const keys = [...P.dirty];
     P.dirty.clear();
     for (const key of keys) {
+      const rev = revisions.get(key);
       const text = serialize(key);
-      if (text == null) continue;
+      if (text == null) { if (critical.has(key)) failures.add(key); continue; }
       const file = fileFor(key);
       try {
         // Async so the 30s snapshot doesn't block the scan loop; atomic so a
@@ -115,8 +132,8 @@ async function writeDirty(): Promise<void> {
         // 고유 tmp — 동기 flushSection과 같은 경로를 안 쓰게(감사 #7의 ENOENT 경합)
         const tmp = `${file}.${process.pid}.${Math.round(performance.now())}.tmp`;
         await writeFile(tmp, text, "utf8");
-        await rename(tmp, file);
-      } catch { /* persistence must never break the app */ }
+        if (revisions.get(key) === rev) renameSync(tmp,file); else unlinkSync(tmp);
+      } catch { if (critical.has(key)) failures.add(key); P.dirty.add(key); }
     }
   } finally {
     P.writing = false;
@@ -137,6 +154,7 @@ function schedule(): void {
 export function saveSection(key: string, value: unknown): void {
   if (!P.hydrated.has(key)) P.hydrated.add(key); // writing counts as knowing
   P.data[key] = value;
+  bump(key);
   P.dirty.add(key);
   schedule();
 }
@@ -144,19 +162,19 @@ export function saveSection(key: string, value: unknown): void {
 /** Stage + write ONE section NOW, synchronously — for state where the record
  *  right before a crash is money (run progress). Only this section is written,
  *  so the cost is its own size, not the whole state. */
-export function flushSection(key: string, value: unknown): void {
+export function flushSection(key: string, value: unknown): boolean {
   if (!P.hydrated.has(key)) P.hydrated.add(key);
   P.data[key] = value;
+  bump(key);
   P.dirty.delete(key); // superseded by this synchronous write
   const text = serialize(key);
-  if (text == null) return;
+  if (text == null) { if (critical.has(key)) failures.add(key); return false; }
   try {
     ensureDir();
     const file = fileFor(key);
-    const tmp = `${file}.${process.pid}.sync.tmp`;
-    writeFileSync(tmp, text, "utf8");
-    renameSync(tmp, file);
-  } catch { /* persistence must never break the app */ }
+    durableWrite(file,text);
+    return true;
+  } catch { if (critical.has(key)) failures.add(key); return false; }
 }
 
 /** Section keys present on disk (diagnostics / ops endpoint). */

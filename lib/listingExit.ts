@@ -78,6 +78,12 @@ const S = g.__arbListingExit;
 if (S.timer) { clearInterval(S.timer); S.timer = null; }
 
 export async function venueTickerPx(venue: string, base: string): Promise<number | null> {
+  if (venue.startsWith("dex:")) {
+    const {resolveToken}=await import("./tokenResolve");
+    const t=await resolveToken(base);
+    const chain=venue.slice(4) as keyof NonNullable<typeof t>["contracts"];
+    return t?.contracts[chain] && t.priceUsd && t.priceUsd>0?t.priceUsd:null;
+  }
   const url = venue === "binance" ? `https://api.binance.com/api/v3/ticker/price?symbol=${base}USDT`
     : venue === "bybit" ? `https://api.bybit.com/v5/market/tickers?category=spot&symbol=${base}USDT`
     : venue === "okx" ? `https://www.okx.com/api/v5/market/ticker?instId=${base}-USDT` : null;
@@ -96,15 +102,15 @@ async function tick(): Promise<void> {
   const { isKilled } = await import("./killswitch");
   const { CONFIG } = await import("./config");
   for (const p of recentListings()) {
-    const buys = (p.buys ?? []).filter((b) => ["binance", "bybit", "okx"].includes(b.where));
-    if (!buys.length) continue;
+    const buys = (p.buys ?? []).filter((b) => b.dry===CONFIG.DRY_RUN && ["binance", "bybit", "okx"].includes(b.where));
+    if (!buys.length || buys.some(b=>!b.dry&&!(b.qty&&b.qty>0)) || new Set(buys.map(b=>b.where)).size!==1) continue;
     const where = buys[0].where;
     const dry = buys.every((b) => b.dry);
     if (!dry && !CONFIG.DRY_RUN && process.env.LISTING_AUTO_LIVE !== "true") continue; // 라이브 이중 옵트인
     // 모의 매수는 체결 수량이 비어 있을 수 있다 — 금액/가격으로 추정한다.
     const qtyOf = (b: { qty?: number | null; usd: number; price?: number | null }) => b.qty ?? (b.price ? b.usd / b.price : 0);
     const boughtQty = buys.reduce((s, b) => s + qtyOf(b), 0);
-    const soldQty = (p.sells ?? []).reduce((s, b) => s + qtyOf(b), 0);
+    const soldQty = (p.sells ?? []).filter(b=>b.dry===CONFIG.DRY_RUN).reduce((s, b) => s + qtyOf(b), 0);
     const qty = boughtQty - soldQty;
     if (!(qty > 1e-12)) continue;
     const key = `${p.base}:${p.announcedAt}`;
@@ -123,6 +129,8 @@ async function tick(): Promise<void> {
       cfg,
     });
     if (!d.sell) continue;
+    const { executionLedger } = await import("./executionLedger");
+    if (!CONFIG.DRY_RUN && executionLedger().unresolved(false).length) continue;
     if (isKilled()) continue; // 킬이면 주문만 안 낸다 — 해제되면 다음 틱에 다시 판단
     S.busy.add(key);
     try {
@@ -130,18 +138,25 @@ async function tick(): Promise<void> {
       const owner = `listing-exit:${Date.now()}`;
       if (!acquireSell(where, p.base, owner)) continue;
       let r;
+      let journal:string|null=null;
       try {
+        journal=executionLedger().beginAction(`listing-exit:${p.base}:${where}`,CONFIG.DRY_RUN);
         const o = await import("./orders");
         r = where === "binance" ? await o.binanceSpot(p.base, "SELL", { qty })
           : where === "bybit" ? await o.bybitOrder(p.base, "SELL", { qty })
           : await o.okxOrder(p.base, "SELL", { qty });
-      } finally { releaseSell(where, p.base, owner); }
+      } catch(e) { if(journal) executionLedger().completeAction(journal,"unknown",null,String(e)); throw e; }
+      finally { releaseSell(where, p.base, owner); }
       logEvent("listing.exit", { base: p.base, where, qty, rule: d.rule, reason: d.reason, entryPx, curPx: cur, ok: r.ok, dry: r.dryRun, message: r.message });
-      if (r.ok) {
-        const proceeds = r.quoteFilled ?? qty * cur;
-        recordListingSell(p.base, { where, usd: proceeds, qty, price: proceeds / qty, ts: Date.now(), dry: !!r.dryRun });
+      if (r.ok && (r.dryRun || ((r.filledQty??0)>0 && r.quoteFilled!=null))) {
+        const filled=r.filledQty??qty;
+        const proceeds = r.quoteFilled ?? filled * cur;
+        recordListingSell(p.base, { where, usd: proceeds, qty:filled, price: proceeds / filled, ts: Date.now(), dry: !!r.dryRun });
+        if(!r.dryRun) { const {recordPnl}=await import("./risk"); recordPnl(proceeds-filled*entryPx); }
+        if(journal) executionLedger().completeAction(journal,"confirmed",r.id,r.message);
         void notifyNow(`🏁 상장 청산 — <b>${p.base}</b> ${d.reason}\n${where} ${qty.toFixed(4)} · $${proceeds.toFixed(2)} (진입 $${usd.toFixed(2)})${r.dryRun ? " (모의)" : ""}`);
       } else {
+        if(journal) executionLedger().completeAction(journal,r.ambiguous||r.ok?"unknown":"rejected",r.id,r.message);
         void notifyNow(`⚠️ 상장 청산 실패 — <b>${p.base}</b> ${d.reason}\n${r.message ?? ""}`);
       }
     } finally { S.busy.delete(key); }

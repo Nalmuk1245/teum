@@ -13,7 +13,12 @@ export type Limits = {
   maxDailyLossUsd: number;
 };
 
-import { loadSection, saveSection, flushSection } from "./persist";
+import { loadSection, flushSection, persistenceHealthy } from "./persist";
+import { CONFIG } from "./config";
+import { executionLedger, type Reservation } from "./executionLedger";
+import { listingPositions } from "./listingPositions";
+import type { ListingPlay } from "./listings";
+import { randomUUID } from "node:crypto";
 
 /** 미실현 손익 스냅샷 (lib/unrealized가 15초마다 채운다). */
 export type Unrealized = { pnlUsd: number; lossUsd: number; openNotionalUsd: number; runsNotionalUsd: number; positions: number; unpriced: number; at: number };
@@ -61,21 +66,22 @@ export function setLimits(p: Partial<Limits>): Limits {
   }
   // flush — 한도를 낮추는 건 대개 사고 중이고, 그 직후 크래시가 정확히 이 값이
   // 필요한 순간이다.
-  flushSection("riskLimits", { ...S.limits });
+  if (!flushSection("riskLimits", { ...S.limits })) throw new Error("리스크 한도 저장 실패");
   return getLimits();
 }
 
 /** Record a settled trade's realized P&L (called from the settle step). */
 export function recordPnl(usd: number) {
+  if (!Number.isFinite(usd)) throw new Error("실현 손익 오류");
   roll();
   S.realizedPnlUsd += usd;
   // flush, not the 30s debounce: a crash right after a large loss is exactly
   // when the tally matters, and losing it resets the daily-loss cap.
-  flushSection("riskPnl", { day: S.day, realizedPnlUsd: S.realizedPnlUsd }); // daily-loss limit survives restarts
+  if (!flushSection("riskPnl", { day: S.day, realizedPnlUsd: S.realizedPnlUsd })) throw new Error("손익 저장 실패"); // daily-loss limit survives restarts
 }
 
 /** 이보다 낡은 미실현 스냅샷은 쓰지 않는다 — 루프가 죽었는데 옛 손실로 진입을 영원히 막으면 안 된다. */
-const UNREAL_STALE_MS = 5 * 60_000;
+const UNREAL_STALE_MS = 45_000;
 export function setUnrealized(u: Unrealized) { S.unrealized = u; }
 function freshUnrealized(): Unrealized | null {
   const u = S.unrealized;
@@ -84,7 +90,8 @@ function freshUnrealized(): Unrealized | null {
 export function riskState() {
   roll();
   const u = freshUnrealized();
-  return { day: S.day, realizedPnlUsd: S.realizedPnlUsd, ...S.limits, unrealizedPnlUsd: u?.pnlUsd ?? null, unrealizedLossUsd: u?.lossUsd ?? null, openNotionalUsd: u?.openNotionalUsd ?? null, unpricedPositions: u?.unpriced ?? 0 };
+  let total:number|null=null; try{total=exposureState().totalUsd;}catch{}
+  return { totalExposureUsd:total,persistenceHealthy:persistenceHealthy(),day: S.day, realizedPnlUsd: S.realizedPnlUsd, ...S.limits, unrealizedPnlUsd: u?.pnlUsd ?? null, unrealizedLossUsd: u?.lossUsd ?? null, openNotionalUsd: u?.openNotionalUsd ?? null, unpricedPositions: u?.unpriced ?? 0 };
 }
 
 /** Server gate at trade entry (buy). Returns a reason string if blocked.
@@ -94,6 +101,13 @@ export function riskState() {
  *  런이 있어도 한도 $500이면 신규 진입이 그대로 나갔다 — 손실이 겹치는 가장 나쁜 순간에. */
 export function checkEntry(sizeUsd: number, opts?: { listing?: boolean }): string | null {
   roll();
+  if (!Number.isFinite(sizeUsd) || sizeUsd <= 0 || !Object.values(S.limits).every(v=>Number.isFinite(v) && v>=0)) return "잘못된 주문 규모 또는 리스크 한도";
+  if (!persistenceHealthy()) return "거래 데이터 저장 오류 — 수동 확인 필요";
+  if (!CONFIG.DRY_RUN) {
+    const ledger = executionLedger();
+    if (ledger.unresolved(false).length || ledger.active(false).some(r=>r.status==="unknown" || r.session!==ledger.session)) return "미확인 거래 — 대조 필요";
+    if (knownExposure(false,[],true) > 0 && (!freshUnrealized() || freshUnrealized()!.unpriced>0)) return "미실현 손익 미확인/만료 — 신규 진입 보류";
+  }
   if (sizeUsd > S.limits.maxPerTradeUsd) {
     return `1회 한도 초과 ($${sizeUsd.toFixed(0)} > $${S.limits.maxPerTradeUsd})`;
   }
@@ -104,8 +118,33 @@ export function checkEntry(sizeUsd: number, opts?: { listing?: boolean }): strin
   if (loss >= S.limits.maxDailyLossUsd) {
     return `일일 손실 한도 도달 (실현 −$${realizedLoss.toFixed(0)}${unrealLoss > 0 ? ` + 미실현 −$${unrealLoss.toFixed(0)}` : ""} ≥ $${S.limits.maxDailyLossUsd}) — 신규 실행 중단`;
   }
-  if (opts?.listing && u && Number.isFinite(S.limits.maxInFlightUsd) && S.limits.maxInFlightUsd > 0 && u.openNotionalUsd + sizeUsd > S.limits.maxInFlightUsd) {
-    return `총 노출 한도 초과 (보유 $${u.openNotionalUsd.toFixed(0)} + $${sizeUsd.toFixed(0)} > $${S.limits.maxInFlightUsd.toFixed(0)})`;
-  }
+  if(opts?.listing&&u&&u.openNotionalUsd+sizeUsd>S.limits.maxInFlightUsd)return "총 노출 한도 초과 (스냅샷)";
   return null;
+}
+
+
+// Current exposure from durable snapshots, excluding runs already reserved in
+// SQLite. Listing lots are counted independently of event age (including DEX).
+export function knownExposure(dry:boolean, active: Reservation[],positionsOnly=false):number {
+  const ids=new Set(active.filter(r=>r.kind==="run").map(r=>r.id));
+  const runs=loadSection<Record<string,{id:string;sizeUsd:number;phase:string;remaining:number;statuses:Record<string,string>;dryRun?:boolean}>>("runs")??{};
+  const runUsd=Object.values(runs).filter(r=>!ids.has(r.id)&&(r.dryRun===undefined||r.dryRun===dry)&&((!positionsOnly&&(r.phase==="running"||r.phase==="paused"))||r.remaining>0||(r.statuses.hedge==="done"&&r.statuses.close!=="done"))).reduce((a,r)=>a+r.sizeUsd,0);
+  const plays=(loadSection<[string,ListingPlay][]>("listingPlays")??[]).map(e=>e[1]);
+  return runUsd+listingPositions(plays,dry).reduce((a,p)=>a+p.usd,0);
+}
+export function reserveEntry(base:string,usd:number,kind:"run"|"listing",id:string=randomUUID()):{id:string}|{error:string} {
+  try {
+    const reason=checkEntry(usd);
+    if(reason) return {error:reason};
+    const ledger=executionLedger();
+    const error=ledger.reserve(id,kind,base,usd,CONFIG.DRY_RUN,S.limits.maxInFlightUsd,a=>knownExposure(CONFIG.DRY_RUN,a));
+    return error?{error}:{id};
+  } catch(e) { return {error:"거래 원장 오류 — 신규 진입 차단: "+(e instanceof Error?e.message:"unknown")}; }
+}
+export function finishEntry(id:string,unknown=false,note="") {
+  executionLedger().finish(id,unknown?"unknown":"closed",note);
+}
+export function exposureState(){
+  const ledger=executionLedger(),active=ledger.active(CONFIG.DRY_RUN);
+  return {totalUsd:knownExposure(CONFIG.DRY_RUN,active)+active.reduce((a,r)=>a+r.usd,0),reservations:active.map(r=>({...r,reviewRequired:r.status==="unknown"||r.session!==ledger.session})),unresolved:ledger.unresolved(CONFIG.DRY_RUN)};
 }

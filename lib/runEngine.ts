@@ -20,7 +20,9 @@ import { runStep } from "./execStep";
 import { quoteOpportunity } from "./quote";
 import { unwind } from "./unwind";
 import { isKilled, setKilled } from "./killswitch";
-import { getLimits } from "./risk";
+import { getLimits, reserveEntry, finishEntry } from "./risk";
+import { executionLedger } from "./executionLedger";
+import { randomUUID } from "node:crypto";
 import { CONFIG, FEES } from "./config";
 import { notify, notifyNow } from "./telegram";
 import { recordPnl } from "./risk";
@@ -32,6 +34,7 @@ export type TxRef = { hash: string; url: string | null };
 
 export type RunView = {
   id: string;
+  dryRun?: boolean;
   opp: Opportunity;
   base: string;
   kind: string;
@@ -215,23 +218,11 @@ function isExecFailure(r: { message?: string; pending?: boolean; defensive?: boo
 }
 
 // ── persist (서버 파일) ───────────────────────────────────────────────────────
-function persistRuns() {
-  if (E.saveTimer) return;
-  E.saveTimer = setTimeout(() => {
-    E.saveTimer = null;
-    try {
-      // Positioned runs FIRST. trimRuns only evicts finished runs and cancelRun
-      // refuses to delete positioned ones, so error runs accumulate — a plain
-      // slice(-30) then dropped exactly the un-deletable positioned ones from
-      // disk, and after a restart they no longer existed (no exposure
-      // accounting, no unwind, no hedge-margin watch).
-      const all = Object.values(E.runs);
-      const held = all.filter((r) => r.remaining > 0 || (r.statuses.hedge === "done" && r.statuses.close !== "done"));
-      const rest = all.filter((r) => !held.includes(r));
-      const keep = [...held, ...rest].slice(0, 30);
-      flushSection("runs", Object.fromEntries(keep.map((r) => [r.id, r])));
-    } catch { /* disk */ }
-  }, 500);
+function persistRuns(): boolean {
+  const all=Object.values(E.runs);
+  const held=all.filter(r=>r.phase==="running"||r.phase==="paused"||r.remaining>0||(r.statuses.hedge==="done"&&r.statuses.close!=="done")||/결과 불명|재시작/.test(r.error??""));
+  const rest=all.filter(r=>!held.includes(r));
+  return flushSection("runs",Object.fromEntries([...held,...rest.slice(0,Math.max(0,MAX_RUNS-held.length))].map(r=>[r.id,r])));
 }
 
 function boot() {
@@ -251,12 +242,19 @@ function boot() {
       E.runs[id] = rv;
       // **이번 부팅이 끊은** 런만 기록한다 — 이전 재시작이 이미 error로 만든 런을 매 부팅마다
       // 다시 적으면 같은 런의 error 레코드가 재시작 횟수만큼 쌓인다.
-      if (cutNow) recordIncomplete(id, "error", rv.error!);
+      if (cutNow) {
+        recordIncomplete(id,"error",rv.error!);
+        if(!CONFIG.DRY_RUN&&rv.dryRun!==true&&!executionLedger().active(false).some(r=>r.id===id)){
+          const journal=executionLedger().beginAction(`legacy-interrupted:${id}`,false,id);
+          executionLedger().completeAction(journal,"unknown",null,"이전 버전 런 중단 — 거래소 실제 자산 대조 필요");
+        }
+      }
       // seq가 복원 런 id와 충돌하지 않게 전진
       const m = /^run_(\d+)_/.exec(id);
       if (m) E.seq = Math.max(E.seq, Number(m[1]));
     }
     if (interrupted > 0) {
+      persistRuns();
       void notify("run:interrupted", `⚠ 서버 재시작 — 진행 중이던 런 ${interrupted}건 중단됨. 실포지션 확인 필요.`);
     }
   } catch { /* malformed */ }
@@ -291,6 +289,7 @@ export function inFlightUsd(): number {
  *  현물 진입가는 규모/체결수량(USD 기준), 헷지 진입가는 숏 체결 금액/수량(USDT). */
 export function riskPositions(): { id: string; base: string; venue: string | null; notionalUsd: number; spotQty: number; spotEntryUsd: number | null; hedgeQty: number; hedgeEntryUsd: number | null }[] {
   return Object.values(E.runs)
+    .filter(r=>r.dryRun===undefined||r.dryRun===CONFIG.DRY_RUN)
     .filter((r) => r.remaining > 0 || (r.statuses.hedge === "done" && r.statuses.close !== "done"))
     .map((r) => {
       const eng = E.engines.get(r.id);
@@ -342,6 +341,7 @@ async function callStep(id: string, eng: Engine, stepId: StepId, opts?: { rollba
   }
 
   const run = E.runs[id];
+  const attemptedQty = eng.qty, attemptedHedge = eng.hedgeQty;
   const r = await runStep(stepId, eng.opp, run?.sizeUsd ?? 0, {
     rollback: opts?.rollback, qty: eng.qty, sinceTs: eng.startTs || undefined,
     // `close` reduces exactly the hedge that was opened, not the threaded qty.
@@ -361,12 +361,20 @@ async function callStep(id: string, eng: Engine, stepId: StepId, opts?: { rollba
       ? Object.entries(run?.txs ?? {}).map(([step, tx]) => ({ step, hash: tx.hash, url: tx.url }))
       : undefined,
   });
+  if (!CONFIG.DRY_RUN && !opts?.rollback && r.ok) {
+    const expected = stepId === "sell" ? attemptedQty : stepId === "close" ? attemptedHedge : undefined;
+    if (expected && r.filledQty && r.filledQty < expected * (1 - 1e-8)) {
+      if (stepId === "sell") patch(id, {remaining: Math.max(0, expected-r.filledQty)});
+      if (stepId === "close") eng.hedgeQty = Math.max(0, expected-r.filledQty);
+      r.ok = false; r.ambiguous = true; r.message += " · 부분 체결 — 잔량 수동 대조 필요";
+    }
+  }
   // The hedge's own fill must not overwrite the carried spot quantity — that
   // coupling is what made the transfer amount fee-adjusted only when hedging was
   // on (and LOT-floored to the PERP step size, stranding the remainder).
   if (typeof r.filledQty === "number" && r.filledQty > 0) {
     if (stepId === "hedge") eng.hedgeQty = r.filledQty;
-    else eng.qty = r.filledQty;
+    else if(stepId !== "close") eng.qty = r.filledQty;
   }
   // 거래소 주문·출금 ID — OrderResult.id가 spread로 실려 온다. 롤백 주문은 `step:rollback`.
   const oid = (r as { id?: string | null }).id;
@@ -380,8 +388,8 @@ async function callStep(id: string, eng: Engine, stepId: StepId, opts?: { rollba
     if (cur) patch(id, { pnlUsd: cur.pnlUsd + r.pnlUsd });
   }
   if (r.fill?.quote && !opts?.rollback) {
-    if (stepId === "buy") { eng.fills.buyQuote = r.fill.quote; eng.fills.buyCcy = r.fill.ccy; eng.fills.buyQty = r.fill.qty; }
-    if (stepId === "sell") { eng.fills.sellQuote = r.fill.quote; eng.fills.sellCcy = r.fill.ccy; eng.fills.sellQty = r.fill.qty; }
+    if (stepId === "buy" || (stepId === "swap" && dexSide === "buy")) { eng.fills.buyQuote = r.fill.quote; eng.fills.buyCcy = r.fill.ccy; eng.fills.buyQty = r.fill.qty; }
+    if (stepId === "sell" || (stepId === "swap" && dexSide === "sell")) { eng.fills.sellQuote = r.fill.quote; eng.fills.sellCcy = r.fill.ccy; eng.fills.sellQty = r.fill.qty; }
     if (stepId === "hedge") eng.fills.hedgeOpenQuote = r.fill.quote;
     if (stepId === "close") eng.fills.hedgeCloseQuote = r.fill.quote;
   }
@@ -514,8 +522,17 @@ async function loop(id: string) {
     const stepT0 = Date.now();
     if (!eng.stepFirstAt.has(i)) eng.stepFirstAt.set(i, stepT0);
     let r: { ok: boolean; message?: string; tx?: TxRef; ambiguous?: boolean; pending?: boolean; defensive?: boolean; replayed?: boolean };
-    try { r = await callStep(id, eng, step.id); }
-    catch (e) { r = { ok: false, message: e instanceof Error ? e.message : "실패" }; }
+    const moneyStep = !["deposit","recv","settle"].includes(step.id);
+    let journal: string | null = null;
+    try {
+      if (!persistRuns()) throw new Error("실행 상태 저장 실패");
+      if (moneyStep) journal = executionLedger().beginAction(`${id}:${step.id}`, CONFIG.DRY_RUN,id);
+      r = await callStep(id, eng, step.id);
+      if (journal) executionLedger().completeAction(journal,r.ambiguous?"unknown":r.ok?"confirmed":"rejected",r.tx?.hash??eng.orderIds[step.id]??null,r.message);
+    } catch (e) {
+      if (journal) { try { executionLedger().completeAction(journal,"unknown",null,String(e)); } catch {} }
+      r = { ok:false,ambiguous:true,message:e instanceof Error?e.message:"실패" };
+    }
     eng.durations[step.id] = Math.round((Date.now() - stepT0) / 1000);
     // 시각까지 남긴다 — 재시도·대기·실패도 각각 한 줄이다. durations는 마지막
     // 시도만 덮어쓰므로, "왜 늦었나"는 이 목록에만 남는다.
@@ -579,8 +596,16 @@ async function loop(id: string) {
           if ((sid === "buy" || sid === "hedge") && run().statuses[sid] === "done") {
             let rb: { ok: boolean; message?: string };
             const rbT0 = Date.now();
-            try { rb = await callStep(id, eng, sid, { rollback: true }); }
-            catch (e) { rb = { ok: false, message: e instanceof Error ? e.message : "롤백 실패" }; }
+            let rbJournal: string | null = null;
+            try {
+              rbJournal=executionLedger().beginAction(`${id}:rollback:${sid}`,CONFIG.DRY_RUN,id);
+              const rr=await callStep(id,eng,sid,{rollback:true});
+              executionLedger().completeAction(rbJournal,("ambiguous" in rr && rr.ambiguous)?"unknown":rr.ok?"confirmed":"rejected",rr.tx?.hash??null,rr.message);
+              rb=rr;
+            } catch(e) {
+              if(rbJournal) { try { executionLedger().completeAction(rbJournal,"unknown",null,String(e)); } catch {} }
+              rb={ok:false,message:e instanceof Error?e.message:"롤백 실패"};
+            }
             pushTimeline(eng, {
               step: sid, label: `${run().plan[j].label} 롤백`, at: rbT0,
               sec: Math.round((Date.now() - rbT0) / 1000), ok: rb.ok, kind: "rollback", message: rb.message,
@@ -606,6 +631,7 @@ async function loop(id: string) {
           : "비가역 단계 이후: 헷지 유지, 수동 처리 필요";
         patch(id, { statuses, messages, txs: upd.txs ?? run().txs, error: `${r.message ?? "단계 실패"} — ${why}`, pauseAt: i, phase: "error" });
         if (r.ambiguous && !CONFIG.DRY_RUN) {
+          finishEntry(id,true,r.message);
           void notifyNow(`❓ <b>${eng.opp.base}</b> ${step.label} 결과 불명 — 거래소 내역 확인 필요 (자동 재시도 차단)`);
         }
       }
@@ -622,11 +648,12 @@ async function loop(id: string) {
       const tq = eng.qty ?? (price ? run().sizeUsd / price : 0);
       upd.totalQty = tq; upd.remaining = tq;
     }
-    if (step.id === "sell" || step.id === "settle") upd.remaining = 0;
+    if (step.id === "sell" || (step.id === "swap" && eng.opp.legs.find(l=>l.venue==="dex")?.side==="sell") || step.id === "settle") upd.remaining = 0;
     patch(id, upd);
     eng.i = i + 1;
   }
   patch(id, { phase: "done", pauseAt: -1 });
+  if (persistRuns()) finishEntry(id);
   eng.busy = false;
 }
 
@@ -671,16 +698,14 @@ export function startRun(cfg: { opp: Opportunity; sizeUsd: number; hedge: boolea
       }
     }
   }
-  const cap = getLimits().maxInFlightUsd;
-  if (Number.isFinite(cap) && cap > 0 && inFlightUsd() + cfg.sizeUsd > cap) {
-    return { error: `총 노출 한도 초과 (진행 중 $${inFlightUsd().toFixed(0)} + $${cfg.sizeUsd.toFixed(0)} > $${cap.toFixed(0)})` };
-  }
-  const id = `run_${++E.seq}_${cfg.opp.base}`;
+  const id = `run_${++E.seq}_${cfg.opp.base}_${randomUUID()}`;
   const plan = buildPlan(cfg.opp, cfg.hedge);
+  const reservation = reserveEntry(cfg.opp.base,cfg.sizeUsd,"run",id);
+  if ("error" in reservation) return reservation;
   const buy = cfg.opp.legs.find((l) => l.side === "buy");
   const sell = cfg.opp.legs.find((l) => l.side === "sell");
   E.runs[id] = {
-    id, opp: cfg.opp, base: cfg.opp.base, kind: cfg.opp.kind,
+    id, dryRun: CONFIG.DRY_RUN, opp: cfg.opp, base: cfg.opp.base, kind: cfg.opp.kind,
     route: `${buy?.venue ?? "?"} → ${sell?.venue ?? "?"}`,
     sizeUsd: cfg.sizeUsd, hedge: cfg.hedge, autoLevel: cfg.autoLevel, plan,
     statuses: {}, messages: {}, txs: {}, phase: "running", pauseAt: -1, error: null,
@@ -692,7 +717,7 @@ export function startRun(cfg: { opp: Opportunity; sizeUsd: number; hedge: boolea
     rolledBack: false, unwindLock: false, opp: cfg.opp,
   });
   trimRuns();
-  persistRuns();
+  if (!persistRuns()) { delete E.runs[id]; E.engines.delete(id); finishEntry(id); return {error:"거래 저장 실패 — 실행 차단"}; }
   // 복기 연결 — 이 기회의 활성 에피소드에 실행 표식.
   void import("./episodes").then((m) => m.markEpisodeExecuted(cfg.opp.id, id, CONFIG.DRY_RUN)).catch(() => {});
   // 경로 프리워밍 — 컨트랙트 교차 검증(CoinGecko+온체인)은 콜드에서 ~2초인데,
@@ -753,6 +778,8 @@ export type CancelResult = { ok: true } | { error: string };
 export function cancelRun(id: string, force = false): CancelResult {
   const run = E.runs[id];
   const eng = E.engines.get(id);
+  if (eng?.busy || run?.unwinding) return {error:"거래 처리 중 — 결과 확인 전 삭제 불가"};
+  if (run && /결과 불명|재시작/.test(run.error??"") && !force) return {error:"미확인 거래 — 원장에서 대조 필요"};
   if (run && !force) {
     const openHedge = run.statuses.hedge === "done" && run.statuses.close !== "done";
     if (run.remaining > 0 || openHedge) {
@@ -769,7 +796,7 @@ export function cancelRun(id: string, force = false): CancelResult {
   if (run && run.phase !== "done") recordIncomplete(id, "cancelled", run.error ? `삭제 (직전 오류: ${run.error})` : `삭제 (${run.phase}, 단계 ${run.plan[run.pauseAt]?.id ?? "?"})`);
   delete E.runs[id];
   E.engines.delete(id);
-  persistRuns();
+  if (persistRuns() && !/결과 불명|재시작/.test(run?.error??"")) finishEntry(id);
   return { ok: true };
 }
 
@@ -781,7 +808,7 @@ export function clearFinished() {
     // "완료 정리" 한 번이 실포지션을 통째로 지워 청산 불가·헷지 감시 중단·노출
     // 한도 0으로 만들었다 (cancelRun에는 있던 가드가 여기엔 없었다).
     const openHedge = run.statuses.hedge === "done" && run.statuses.close !== "done";
-    if (run.remaining > 0 || openHedge) continue;
+    if (run.remaining > 0 || openHedge || /결과 불명|재시작/.test(run.error??"")) continue;
     if (run.phase === "done" || (run.phase === "error" && !E.engines.has(id))) {
       E.engines.delete(id);
       delete E.runs[id];
@@ -809,10 +836,13 @@ export async function unwindRun(id: string, fraction: number): Promise<UnwindRun
     const step = run.plan[eng.i]?.label ?? "?";
     return { error: `실행 루프가 진행 중(${step}) — 청산 불가. 취소로 루프를 먼저 세우거나 단계가 끝난 뒤 다시 시도` };
   }
+  if (!persistRuns()) return {error:"거래 상태 저장 실패"};
   if (eng) eng.unwindLock = true;
   patch(id, { unwinding: true });
+  let unwindJournal: string | null = null;
   try {
-    const result = await unwind(run.opp, run.remaining, fraction);
+    unwindJournal=executionLedger().beginAction(`${id}:unwind`,CONFIG.DRY_RUN,id);
+    const result = await unwind({...run.opp,hasPerp:run.statuses.hedge==="done"&&run.statuses.close!=="done"}, run.remaining, fraction);
     // Feed the daily-loss limit and the trade log. `recordPnl` was only called
     // from settle, so every loss realized through the UNWIND path — the path you
     // use precisely when a trade went wrong — never counted toward
@@ -847,8 +877,11 @@ export async function unwindRun(id: string, fraction: number): Promise<UnwindRun
       unwindLog: [...cur.unwindLog, ...(result.log ?? [])],
       unwinding: false,
     });
+    if (unwindJournal) executionLedger().completeAction(unwindJournal,result.ambiguous?"unknown":"confirmed",null,result.ambiguous?"청산 결과 수동 대조 필요":"청산 결과 기록");
+    if(result.ambiguous){finishEntry(id,true,"청산 결과 미확인");return {error:"청산 결과 미확인 — 수동 대조 필요"};}
     return { ok: true };
   } catch (e) {
+    if(unwindJournal) { try { executionLedger().completeAction(unwindJournal,"unknown",null,String(e)); } catch {} }
     const cur = E.runs[id] ?? run;
     const msg = e instanceof Error ? e.message : "?";
     patch(id, { unwindLog: [...cur.unwindLog, `청산 오류: ${msg}`], unwinding: false });
