@@ -47,7 +47,7 @@ npm run dev
 
 ## 설정
 
-설정은 `.env.local`에 넣습니다. 전체 목록은 [.env.example](.env.example)과 [RUNBOOK.md](RUNBOOK.md)에 있습니다.
+설정은 `.env.local`에 넣습니다. 더 많은 항목과 설명은 [.env.example](.env.example)과 [RUNBOOK.md](RUNBOOK.md)에 있습니다.
 
 | 이름 | 용도 |
 |---|---|
